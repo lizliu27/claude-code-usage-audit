@@ -454,7 +454,7 @@ class SpendTest(unittest.TestCase):
 
     def test_output_privacy(self):
         fx, _ = self.build()
-        for extra in ([], ["--json"]):
+        for extra in ([], ["--json"], ["--share"]):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(T.main(["--projects-dir", fx.root] + extra), 0)
@@ -463,6 +463,109 @@ class SpendTest(unittest.TestCase):
                            "secret-project", "projA", "sess1", fx.root, "acme-secret-reviewer",
                            "123456789012", "arn:aws", "agent:custom"):
                 self.assertNotIn(secret, out, secret)
+
+
+# --------------------------------------------------------------------------- share block
+
+def run_main(*args):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = T.main(list(args))
+    return code, buf.getvalue()
+
+
+class ShareBlockTest(unittest.TestCase):
+    def check_form(self, block):
+        lines = block.splitlines()
+        self.assertTrue(6 <= len(lines) <= 9, block)
+        self.assertIn(T.REPO_URL, block)
+        self.assertIn("API list prices", block)
+        for line in lines:
+            self.assertLessEqual(line.count("$"), 1, line)   # a '$' pair can render as math on GitHub
+        return lines
+
+    def test_figures_match_the_report(self):
+        fx, r = SpendTest.build(self)
+        block = r["share_block"]
+        self.check_form(block)
+        b, sp = r["spend"]["bill"], r["spend"]
+        self.assertIn("Subagent spawns: 5, 2026-11-01 to 2026-11-01", block)
+        self.assertIn("Subagent spend: $%.2f (priced models only), %s%% of all spend" % (
+            b["subagents"]["usd_total"], b["subagent_share_of_usd_pct"]), block)
+        lr = sp["context_growth"]["spawns_over_50_turns"]
+        self.assertIn("more than 50 turns: 0 of 5, %s%% of subagent dollars" % lr["share_of_subagent_usd_pct"], block)
+        v = sp["mid_run_misses"]["subagents"]["options"]["resume_within_5_min"]
+        self.assertIn("cache expired: 1, $%.2f extra, %s%% of subagent dollars"
+                      % (v["usd_avoidable"], v["share_of_subagent_usd_pct"]), block)
+        self.assertIn("Median start-up context per spawn: %s bytes"
+                      % f"{r['first_message_layout']['startup_bytes']['median']:,}", block)
+        # The same block in all three outputs.
+        _, text = run_main("--projects-dir", fx.root)
+        self.assertIn(T.SHARE_HEADING + "\n" + "=" * 72 + "\n", text)
+        _, share = run_main("--projects-dir", fx.root, "--share")
+        self.assertEqual(share.strip(), text.split("=" * 72 + "\n")[-1].strip())
+        _, js = run_main("--projects-dir", fx.root, "--json")
+        self.assertEqual(json.loads(js)["share_block"], share.strip())
+
+    def test_startup_line_with_a_warm_predecessor(self):
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", simple("a1", 0))
+        fx.sub("projA", "sess1", simple("a2", 60, u=(18000, 21000)))
+        r = fx.report()
+        cons = r["avoidable_startup_writes"]["conservative"]
+        self.assertIn("cache breakpoint (anthropics/claude-code#112089): $%.2f over 1 spawns" % cons["usd"],
+                      r["share_block"])
+        self.assertNotIn("n/a", r["share_block"])
+
+    def test_no_spawns_is_na_not_zero(self):
+        fx = Fixture(self)
+        fx.parent("projA", "sess1", Run("main", qs="repl_main_thread").first(0, 3, STARTUP_A, "b", usage(0, 9)))
+        block = fx.report()["share_block"]
+        self.check_form(block)
+        self.assertIn("Subagent spawns: none found", block)
+        self.assertIn("Subagent spend: n/a (no spawns)", block)
+        self.assertIn("more than 50 turns: n/a", block)
+        self.assertIn("cache expired: n/a", block)
+        self.assertIn("#112089): n/a (no request bodies recorded)", block)
+        self.assertIn("start-up context per spawn: n/a", block)
+        self.assertNotIn("$0", block)
+
+    def test_no_request_bodies(self):
+        fx = Fixture(self)
+        for name, t in (("n1", 0), ("n2", 60)):
+            fx.sub("projA", "sess1", usage_only(Run(name).first(t, t + 3, STARTUP_A, "b", usage(0, 30000))))
+        block = fx.report()["share_block"]
+        self.check_form(block)
+        self.assertIn("Subagent spend: $", block)
+        self.assertIn("#112089): n/a (no request bodies recorded)", block)
+        self.assertIn("start-up context per spawn: n/a (no request bodies recorded)", block)
+
+    def test_unpriced_models(self):
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", simple("u1", 0, model="claude-sonnet-5-1"))       # not in the price table
+        fx.sub("projA", "sess1", simple("u2", 60, u=(18000, 21000), model="claude-sonnet-5-1"))
+        r = fx.report()
+        self.assertEqual(r["spend"]["bill"]["subagents"]["usd_total"], 0)
+        block = r["share_block"]
+        self.check_form(block)
+        self.assertIn("Subagent spend: n/a (subagent models not in the price table)", block)
+        self.assertIn("more than 50 turns: n/a", block)
+        self.assertIn("cache expired: n/a", block)
+        self.assertIn("#112089): n/a (models not in the price table)", block)
+        self.assertNotIn("$0", block)
+
+    def test_no_qualifying_spawn(self):
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", Run("p1").first(0, 4, STARTUP_A, "b1", usage(0, 30000)))
+        fx.sub("projA", "sess1", Run("p2").first(1, 5, STARTUP_A, "b2", usage(0, 30000)))   # parallel
+        block = fx.report()["share_block"]
+        self.assertIn("#112089): n/a (no spawn followed an identical finished one", block)
+        self.assertNotIn("$0.00 over", block)
+
+    def test_share_and_json_are_exclusive(self):
+        fx = Fixture(self)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            T.main(["--projects-dir", fx.root, "--share", "--json"])
 
 
 if __name__ == "__main__":

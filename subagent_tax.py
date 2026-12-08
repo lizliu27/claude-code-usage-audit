@@ -14,7 +14,7 @@ that are not plain claude-* names are other-model; file paths are compared only
 as SHA-256 hashes in memory.
 
 Usage:
-    python3 subagent_tax.py [--projects-dir DIR] [--since YYYY-MM-DD] [--json]
+    python3 subagent_tax.py [--projects-dir DIR] [--since YYYY-MM-DD] [--json | --share]
 
 Background: https://github.com/anthropics/claude-code/issues/112089
 """
@@ -1270,7 +1270,91 @@ def build_report(projects_dir, since_ts=None, now=None):
     result["sources"] = dict(stats)
     run_at = datetime.fromtimestamp(now, timezone.utc) if now else datetime.now(timezone.utc)
     result["run_at_utc"] = run_at.strftime("%Y-%m-%d %H:%M")
+    result["share_block"] = share_block(result)
     return result
+
+
+# --------------------------------------------------------------------------- share block
+
+REPO_URL = "https://github.com/lizliu27/subagent-tax"
+SHARE_HEADING = "Summary to share (safe to paste: numbers, UTC dates and the repo link only)"
+
+
+def _usd_str(v):
+    return "${:,.2f}".format(v)
+
+
+def share_block(r):
+    """A short plain-text summary for comparing machines. Only figures already in the report.
+
+    Each line holds at most one '$', so GitHub does not read a pair as inline math. A figure that
+    cannot be computed here (no spawns, no request bodies, unpriced models) is 'n/a' with a reason,
+    never a zero."""
+    s, sp = r["spawns"], r["spend"]
+    b = sp["bill"]
+    sb, pb = b["subagents"], b["parents"]
+    lines = ["subagent-tax results (%s)" % REPO_URL,
+             "- Run %s UTC. Dollars are API list prices, not what a subscription costs." % r["run_at_utc"]]
+    if s["count"]:
+        lines.append("- Subagent spawns: %s, %s to %s" % (f"{s['count']:,}", s["first_date_utc"], s["last_date_utc"]))
+    else:
+        lines.append("- Subagent spawns: none found")
+
+    # Dollars are computable only if some subagent request was priced.
+    def priced(x):
+        return x["tokens_total"] > sum(x["unpriced_tokens"].values())
+
+    sub_priced = priced(sb)
+    if not s["count"]:
+        why = "no spawns"
+    elif not sb["tokens_total"]:
+        why = "no recorded subagent responses"
+    else:
+        why = "subagent models not in the price table"
+    partial = " (priced models only)" if sb["unpriced_tokens"] else ""
+
+    if sub_priced:
+        pct = b["subagent_share_of_usd_pct"]
+        parents_unpriced = pb["tokens_total"] > 0 and not priced(pb)
+        share = ("share of all spend n/a (parent-session models not in the price table)" if parents_unpriced
+                 else "%s%% of all spend recorded in local transcripts%s" % (
+                     pct, " (parent sessions: priced models only)" if pb["unpriced_tokens"] else ""))
+        lines.append("- Subagent spend: %s%s, %s" % (_usd_str(sb["usd_total"]), partial, share))
+        lr = sp["context_growth"]["spawns_over_50_turns"]
+        lines.append("- Spawns with more than 50 turns: %d of %d, %s%% of subagent dollars"
+                     % (lr["spawns"], lr["of_spawns"], lr["share_of_subagent_usd_pct"]))
+        v = sp["mid_run_misses"]["subagents"]["options"]["resume_within_5_min"]
+        lines.append("- Subagents resumed after their 5-min cache expired: %d, %s extra, %s%% of subagent dollars"
+                     % (v["resumes_after_ttl"], _usd_str(v["usd_avoidable"]), v["share_of_subagent_usd_pct"]))
+    else:
+        lines.append("- Subagent spend: n/a (%s)" % why)
+        lines.append("- Spawns with more than 50 turns: n/a (%s)" % why)
+        lines.append("- Subagents resumed after their 5-min cache expired: n/a (%s)" % why)
+
+    # Start-up re-write (issue #112089): the conservative estimate, plus the median start-up size.
+    has_body = bool(s["evidence"].get("request-body"))
+    cons = r["avoidable_startup_writes"]["conservative"]
+    label = "- Start-up context re-write avoidable with a cache breakpoint (anthropics/claude-code#112089): "
+    if not has_body:
+        lines.append(label + "n/a (no request bodies recorded)")
+    elif isinstance(cons["usd"], str):
+        lines.append(label + ("n/a (no spawn followed an identical finished one within 5 min in the same session)"
+                              if cons["spawns"] == 0 else "n/a (no start-up token estimate)"))
+    elif cons.get("unpriced_tokens") and cons["unpriced_tokens"] >= cons["tokens"]:
+        lines.append(label + "n/a (models not in the price table)")
+    else:
+        lines.append(label + "%s over %d spawns%s" % (_usd_str(cons["usd"]), cons["spawns_with_estimate"],
+                                                      " (priced models only)" if cons.get("unpriced_tokens") else ""))
+    lay = r["first_message_layout"]
+    sb_bytes, st_tok = lay["startup_bytes"], lay["startup_tokens_est"]
+    if has_body and sb_bytes.get("n"):
+        size = "%s bytes" % f"{sb_bytes['median']:,}"
+        if st_tok.get("n"):
+            size += " (about %s tokens)" % f"{st_tok['median']:,}"
+        lines.append("- Median start-up context per spawn: " + size)
+    else:
+        lines.append("- Median start-up context per spawn: n/a (no request bodies recorded)")
+    return "\n".join(lines)
 
 
 def fmt_dist(d):
@@ -1380,6 +1464,10 @@ def print_text(r):
     p("  wider scenario, start-up blocks only: %s tokens" % _fmt_tokens(a["wider_scenario_startup_only_tokens"]))
     p("  %s" % a["note"])
     print_spend(r["spend"])
+    p("")
+    p(SHARE_HEADING)
+    p("=" * 72)
+    p(r["share_block"])
 
 
 def print_spend(sp):
@@ -1479,12 +1567,15 @@ def print_spend(sp):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="subagent_tax.py", description=__doc__.split("\n")[0])
     ap.add_argument("--projects-dir", default=os.path.expanduser("~/.claude/projects"))
     ap.add_argument("--since", help="report only spawns and parent sessions whose first request is on or "
                                     "after this UTC date (YYYY-MM-DD); earlier spawns still count as "
                                     "predecessors and first readers")
-    ap.add_argument("--json", action="store_true", help="print JSON instead of text")
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="print JSON instead of text")
+    out.add_argument("--share", action="store_true",
+                     help="print only a short summary that is safe to paste (counts, dollars, UTC dates)")
     args = ap.parse_args(argv)
     since_ts = None
     if args.since:
@@ -1498,6 +1589,8 @@ def main(argv=None):
     if args.json:
         json.dump(result, sys.stdout, indent=2, sort_keys=True)
         print()
+    elif args.share:
+        print(result["share_block"])
     else:
         print_text(result)
     return 0
