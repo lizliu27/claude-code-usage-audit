@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""subagent-tax: where does Claude Code subagent spend go?
+"""claude-code-usage-audit: what is eating my Claude Code usage?
 
-Reports, from local Claude Code transcripts, the subagent bill by token type and
-phase, context growth, mid-run cache misses, hand-back size, duplicate file
-reads, spawns that ended without a report, and the start-up context that each
-spawn writes to the prompt cache again (the v1 measurement, issue #112089).
+Reports, from local Claude Code transcripts, where all recorded usage goes (parent
+sessions and subagents), ranked, with each item labelled ordinary work or avoidable
+(and by what change, under what assumption). Sections: parent sessions (bill,
+context growth, mid-session cache misses by cause), what fills the context,
+subagents (bill, context growth, misses, hand-back size, duplicate reads, endings)
+and the start-up context that each spawn writes to the prompt cache again
+(issue https://github.com/anthropics/claude-code/issues/112089).
+
+Dollars are API list prices, used as a proxy: subscription plans do not publish a
+conversion from tokens to allowance.
 
 Read-only. Python 3.8+ standard library only. Output holds only counts, token
-numbers, dollars, UTC dates, built-in agent type names and Claude model names.
-Transcript text, paths and project names are never printed: projects are
-project-1, project-2...; custom agent types are custom-1, custom-2...; model IDs
-that are not plain claude-* names are other-model; file paths are compared only
-as SHA-256 hashes in memory.
+numbers, dollars, UTC dates, built-in agent type and tool names, Claude model names
+and Claude Code version numbers. Transcript text, paths and project names are never
+printed: projects are project-1, project-2...; custom agent types are custom-1...;
+MCP and custom tool names are mcp-tool-1..., other-tool-1...; model IDs that are not
+plain claude-* names are other-model; file paths are compared only as SHA-256 hashes
+in memory.
 
 Usage:
-    python3 subagent_tax.py [--projects-dir DIR] [--since YYYY-MM-DD] [--json | --share]
+    python3 usage_audit.py [--projects-dir DIR] [--since YYYY-MM-DD] [--json | --share]
 
 Background: https://github.com/anthropics/claude-code/issues/112089
 """
 
 import argparse
+import bisect
 import glob
 import hashlib
 import json
@@ -39,6 +47,16 @@ KNOWN_TYPES = {
 BUILTIN_AGENT_TYPES = {
     "general-purpose", "Explore", "Plan", "statusline-setup", "claude-code-guide",
     "web-fetch", "output-style-setup", "fork", "claude",
+}
+# Claude Code's own tool names: printed as they are. Any other name (MCP, custom) is a placeholder.
+BUILTIN_TOOLS = {
+    "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Bash", "BashOutput",
+    "KillShell", "KillBash", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Task", "Agent",
+    "TodoWrite", "TodoRead", "ExitPlanMode", "EnterPlanMode", "SlashCommand", "Skill", "ToolSearch",
+    "SendMessage", "SubagentHandback", "TaskStop", "TaskOutput", "TaskCreate", "TaskUpdate",
+    "TaskList", "TaskGet", "Monitor", "EnterWorktree", "ExitWorktree", "AskUserQuestion",
+    "CronCreate", "CronDelete", "CronList", "ListAgents", "LSP", "WaitForMcpServers",
+    "ListMcpResourcesTool", "ReadMcpResourceTool",
 }
 REMINDER_PREFIX = "<system-reminder>"
 WINDOW_5M = 5 * 60
@@ -88,6 +106,10 @@ TOKEN_TYPES = ("input", "write_5m", "write_1h", "read", "output")
 P_IN, P_W5, P_W1H, P_READ, P_OUT = range(5)
 TURN_BUCKETS = ((1, 5), (6, 10), (11, 25), (26, 50), (51, 100), (101, 10 ** 9))
 TURN_INDEX_BUCKETS = ((1, 1), (2, 5), (6, 10), (11, 25), (26, 50), (51, 100), (101, 10 ** 9))
+# Parent sessions run much longer than subagents, so their buckets reach further.
+PARENT_TURN_BUCKETS = ((1, 10), (11, 50), (51, 100), (101, 250), (251, 500), (501, 10 ** 9))
+PARENT_INDEX_BUCKETS = ((1, 1), (2, 10), (11, 50), (51, 100), (101, 250), (251, 500), (501, 10 ** 9))
+GAP_HOUR_BUCKETS = ((1, 2), (2, 8), (8, 24), (24, 72), (72, None))   # [lo, hi) hours
 MISS_MIN_PREV_TOKENS = 2000   # ignore tiny prompts
 MISS_READ_FRACTION = 0.5      # read < half of the previous prompt = the prefix was not reused
 TASK_ID_RE = re.compile(r"<task-id>(\w+)</task-id>")
@@ -328,6 +350,8 @@ def _ingest(run, rec, path, seen_msg_ids):
                 if b.get("id") in run["tool_ids"]:
                     continue          # the same tool call repeated on another line
                 run["tool_ids"].add(b.get("id"))
+                if isinstance(b.get("name"), str):
+                    run["tool_names"][b["id"]] = b["name"]      # raw name: never leaves memory
             if b.get("name") == "Read" and isinstance(inp.get("file_path"), str):
                 off, lim = inp.get("offset"), inp.get("limit")
                 off = off if isinstance(off, int) and not isinstance(off, bool) and off > 0 else 1
@@ -353,6 +377,7 @@ def _ingest(run, rec, path, seen_msg_ids):
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
                     run["results"][b["tool_use_id"]] = _bytes(b.get("content"))
+        _ingest_fill(run, rec, t, content)
         text = content if isinstance(content, str) else " ".join(
             b.get("text", "") for b in _list(content) if isinstance(b, dict) and isinstance(b.get("text"), str))
         if "<task-notification>" in text:
@@ -363,12 +388,74 @@ def _ingest(run, rec, path, seen_msg_ids):
                     run["notif_status"][tid.group(1)] = v if v in ("completed", "failed", "killed") else "other"
 
 
+def _text_bytes(content):
+    """UTF-8 bytes of the text in a tool result or message; images are not counted
+    (their token cost depends on pixel size, not on the encoded bytes)."""
+    if isinstance(content, str):
+        return len(content.encode("utf-8")), 0
+    n = images = 0
+    for b in _list(content):
+        if isinstance(b, dict):
+            if b.get("type") == "image" or b.get("type") == "document":
+                images += 1
+            elif isinstance(b.get("text"), str):
+                n += len(b["text"].encode("utf-8"))
+    return n, images
+
+
+def _ingest_fill(run, rec, t, content):
+    """Record what was added to the conversation, by source, with its time.
+
+    Sources: tool results (by raw tool name, kept in memory only), attachments the
+    harness rendered into the request ('rendered'), the user's own prompts, and
+    harness-injected messages (skill or command bodies, reminders). Model output is
+    taken later from measured output tokens."""
+    ts = parse_ts(rec.get("timestamp"))
+    if ts is None:
+        return
+    uid = rec.get("uuid")
+    if isinstance(uid, str):
+        if uid in run["fill_uuids"]:
+            return
+        run["fill_uuids"].add(uid)
+    if t == "attachment":
+        rendered = rec.get("rendered")
+        if isinstance(rendered, list):
+            run["fill"].append((ts, ("attachments",), _bytes(rendered)))
+        return
+    if rec.get("isVisibleInTranscriptOnly"):
+        return
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else _list(content)
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        kind = b.get("type")
+        if kind == "tool_result":
+            tid = b.get("tool_use_id")
+            if not isinstance(tid, str) or tid in run["fill_results"]:
+                continue
+            run["fill_results"].add(tid)
+            n, images = _text_bytes(b.get("content"))
+            run["fill"].append((ts, ("tool", tid), n))
+            run["fill_images"] += images
+        elif kind == "text" and isinstance(b.get("text"), str):
+            text = b["text"]
+            if rec.get("isCompactSummary"):
+                continue          # part of the post-compaction context, counted there
+            src = "harness messages" if (rec.get("isMeta") or text.lstrip().startswith(REMINDER_PREFIX)) \
+                else "your prompts"
+            run["fill"].append((ts, (src,), len(text.encode("utf-8"))))
+        elif kind in ("image", "document"):
+            run["fill_images"] += 1
+
+
 def scan_file(path, stats, seen_msg_ids):
     """One streaming pass over a transcript. Returns a run, or None if a record
     could not be processed (the file is then skipped and counted)."""
     run = {"requests": {}, "usage": {}, "compact_ts": [], "reads": [], "results": {}, "handbacks": [],
            "notif_status": {}, "last": None, "turn_end": {}, "tool_ids": set(), "api_error": False, "attribution": None,
-           "record_types": Counter(), "stats": stats}
+           "record_types": Counter(), "stats": stats,
+           "tool_names": {}, "fill": [], "fill_uuids": set(), "fill_results": set(), "fill_images": 0}
     try:
         for rec in read_jsonl(path, stats):
             _ingest(run, rec, path, seen_msg_ids)
@@ -409,6 +496,10 @@ def scan_file(path, stats, seen_msg_ids):
     for r in run["reads"]:
         r["bytes"] = run["results"].get(r["id"])
     run["results"] = None
+    # Resolve tool results to their (raw) tool name; sort the fill records by time.
+    run["fill"] = sorted(((ts, ("tool", run["tool_names"].get(k[1], "")) if k[0] == "tool" else k, n)
+                          for ts, k, n in run["fill"]), key=lambda f: f[0])
+    run["fill_uuids"] = run["fill_results"] = None
     run["handback_keys"] = {h["key"] for h in run["handbacks"]}
     # A request after which the agent had finished: it called the hand-back tool, or
     # its reply ended the turn (end_turn), as versions without SubagentHandback do.
@@ -835,9 +926,17 @@ def analyse(all_spawns, stats, record_types):
     if isinstance(wider["usd"], float):
         wider["extra_usd_for_1h_writes_on_all_first_requests"] = _money(extra_1h)
         wider["net_usd"] = _money(wider["usd"] - extra_1h)
+    st_tok, st_usd = 0, 0.0
+    for s in spawns:
+        p = price_for(s["pkey"], 0)
+        if s["startup_tokens_est"] and not s["startup_cached"] and p:
+            st_tok += s["startup_tokens_est"]
+            st_usd += s["startup_tokens_est"] * p[P_W5] / 1e6
     out["avoidable_startup_writes"] = {
         "label": "estimated; harness change (cache breakpoint after the start-up blocks)",
         "first_request_cache_write_total": sum(s["write"] for s in spawns),
+        "startup_tokens_written_total_est": st_tok,
+        "startup_write_usd_est": _money(st_usd),
         "conservative": dict(avoidable(hits(gaps_session, WINDOW_5M, "request-body")), assumption=(
             "Breakpoint after the start-up blocks (before the brief). Only spawns whose identical-prefix "
             "predecessor is in the same parent session, had its first response back, and sent its first "
@@ -861,9 +960,10 @@ def analyse(all_spawns, stats, record_types):
 
 RESUME_GT = "resumed after finishing (hand-back or final reply), gap > TTL"
 RESUME_LE = "resumed after finishing (hand-back or final reply), within TTL"
+TTL_SWITCH = "cache TTL changed between requests (5 min / 1 h)"
 MISS_ORDER_NOTE = ("each miss gets the first matching cause in this order: compaction, model changed, "
                    "tools/system changed, resumed after finishing, earlier messages changed, gap > TTL, "
-                   "unexplained. Causes can overlap, so 'gap > TTL' is a lower bound; see "
+                   "cache TTL changed, unexplained. Causes can overlap, so 'gap > TTL' is a lower bound; see "
                    "'also_gap_over_ttl' per cause.")
 
 
@@ -887,6 +987,10 @@ def classify_miss(prev, cur, run, is_subagent):
             return "earlier messages changed", over
     if over:
         return "gap > TTL", over
+    if prev["ttl"] != cur["ttl"]:
+        # A 5-minute entry and a 1-hour request (or the reverse) seconds apart: the second
+        # request did not read what the first had just written.
+        return TTL_SWITCH, over
     return "unexplained", over
 
 
@@ -1015,17 +1119,27 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
     def misses_for(runs, is_subagent, turn_key):
         rows = []
         for run in runs:
+            first_prompt = run[turn_key][0]["prompt"] if run[turn_key] else 0
             for prev, cur in _chain_pairs(run[turn_key]):
                 if not _is_miss(prev, cur):
                     continue
                 rew = _rewritten(prev, cur)
                 p = price_for(cur["pkey"], cur["prompt"])
-                extra = None
+                extra = spend = wprice = None
                 if p is not None:
                     wprice = p[P_W1H] if cur["write_1h"] > cur["write_5m"] else p[P_W5]
                     extra = rew * (wprice - p[P_READ]) / 1e6
+                if p is not None and cur["cost"]:
+                    mult = 1.1 if cur.get("geo") == "us" else 1.0
+                    # What the re-written tokens cost on this request (never more than its writes + input).
+                    spend = min(rew * wprice * mult / 1e6,
+                                cur["cost"]["input"] + cur["cost"]["write_5m"] + cur["cost"]["write_1h"])
                 cls, over = classify_miss(prev, cur, run, is_subagent)
-                rows.append({"cls": cls, "over": over, "gap": cur["ts"] - prev["ts"], "tokens": rew, "usd": extra})
+                rows.append({"cls": cls, "over": over, "gap": cur["ts"] - prev["ts"], "tokens": rew, "usd": extra,
+                             "who": "subagent" if is_subagent else "parent", "spend": spend, "wprice": wprice,
+                             "prev_prompt": prev["prompt"], "first_prompt": first_prompt,
+                             "source": source_of(cur)})
+        miss_rows.extend(rows)
         by = defaultdict(list)
         for r in rows:
             by[r["cls"]].append(r)
@@ -1040,6 +1154,7 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
                                  "gap_hours_median": round(statistics.median([r["gap"] for r in v]) / 3600, 1)}
                              for k, v in sorted(by.items(), key=lambda kv: -len(kv[1]))}}
 
+    miss_rows = []
     for _, run in sub_runs:
         run["all_turns"] = run["turns"]
     sub_miss = misses_for([r for _, r in sub_runs], True, "all_turns")
@@ -1083,7 +1198,7 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
                 # Per the docs' TTL-mixing rule, a 5m hit before a missed 1h breakpoint does not
                 # count, so the whole prompt is billed as a 1h write.
                 fin_extra += x["prompt"] * p[P_W1H] / 1e6 - (
-                    x["cost"]["read"] + x["cost"]["write_5m"] + x["cost"]["input"])
+                    x["cost"]["read"] + x["cost"]["write_5m"] + x["cost"]["write_1h"] + x["cost"]["input"])
     sub_miss["options"] = {
         "resume_within_5_min": {
             "label": "estimated; user habit",
@@ -1117,6 +1232,7 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
         "subagents": sub_miss,
         "parents": misses_for(list(parent_runs.values()), False, "in_range_turns"),
     }
+    out["_miss_rows"] = miss_rows          # in memory only; removed before output
 
     # ---- 4. hand-back ratio
     rep_tok, sp_tok, sp_usd, ratio = [], [], [], []
@@ -1254,6 +1370,376 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
     return out
 
 
+# --------------------------------------------------------------------------- parent sessions
+
+def _pct(a, b):
+    return round(100.0 * a / b, 1) if b else None
+
+
+def _gap_bucket(hours):
+    for lo, hi in GAP_HOUR_BUCKETS:
+        if hours >= lo and (hi is None or hours < hi):
+            return ("%d h or more" % lo) if hi is None else ("%d-%d h" % (lo, hi))
+    return "other"
+
+
+def analyse_parents(parent_runs, miss_rows):
+    """Parent sessions at the depth subagents get: context growth, longest sessions,
+    expired-cache returns by gap, and what the 1-hour cache TTL costs and saves."""
+    runs = [r for r in parent_runs.values() if r["in_range"] and r["turns"]]
+    sessions, by_index = [], defaultdict(list)
+    base = growth = 0.0
+    premium = saved = 0.0
+    returns_5_60 = 0
+    for run in runs:
+        turns = run["turns"]
+        first = turns[0]["prompt"]
+        sessions.append({"turns": len(turns), "usd": sum(_usd(x) for x in turns)})
+        for x in turns:
+            by_index[_bucket(x["index"], PARENT_INDEX_BUCKETS)].append(x["read"])
+            if x["index"] > 1 and x["cost"] and x["read"]:
+                b = min(x["read"], first)
+                base += x["cost"]["read"] * b / x["read"]
+                growth += x["cost"]["read"] * (x["read"] - b) / x["read"]
+            p = price_for(x["pkey"], x["prompt"])
+            if p and x["cost"]:
+                premium += x["write_1h"] * (p[P_W1H] - p[P_W5]) / 1e6
+        for prev, cur in _chain_pairs(turns):
+            gap = cur["ts"] - prev["ts"]
+            p = price_for(cur["pkey"], cur["prompt"])
+            if p and cur["cost"] and 300 < gap <= 3600 and prev["ttl"] == 3600 and not _is_miss(prev, cur):
+                returns_5_60 += 1
+                saved += cur["read"] * (p[P_W5] - p[P_READ]) / 1e6
+    total = sum(s["usd"] for s in sessions)
+    buckets = defaultdict(list)
+    for s in sessions:
+        buckets[_bucket(s["turns"], PARENT_TURN_BUCKETS)].append(s)
+    k = -(-len(sessions) // 10)
+    longest = sorted(sessions, key=lambda s: -s["turns"])[:k]
+    over = [r for r in miss_rows if r["who"] == "parent" and r["over"]]
+    gaps = defaultdict(list)
+    for r in over:
+        gaps[_gap_bucket(r["gap"] / 3600.0)].append(r)
+    gap_order = [_gap_bucket(lo) for lo, _ in GAP_HOUR_BUCKETS]
+    return {
+        "label": "spend, not waste (tokens and dollars measured; split of reads estimated)",
+        "sessions": len(sessions),
+        "turns_per_session": dist([s["turns"] for s in sessions]),
+        "cache_read_per_turn_by_turn_index": {k_: dist(by_index[k_]) for k_ in sorted(by_index, key=_bucket_order)},
+        "cost_by_turn_count": {
+            k_: {"sessions": len(buckets[k_]), "usd": _money(sum(s["usd"] for s in buckets[k_])),
+                 "usd_per_session": dist([s["usd"] for s in buckets[k_]], 2),
+                 "share_of_parent_usd_pct": _pct(sum(s["usd"] for s in buckets[k_]), total)}
+            for k_ in sorted(buckets, key=_bucket_order)},
+        "longest_tenth_of_sessions": {
+            "sessions": len(longest), "of_sessions": len(sessions),
+            "min_turns": min(s["turns"] for s in longest) if longest else None,
+            "share_of_parent_usd_pct": _pct(sum(s["usd"] for s in longest), total)},
+        "rereading_usd": {
+            "later_turn_cache_reads_total": _money(base + growth),
+            "of_which_first_request_prefix": _money(base),
+            "of_which_accumulated_context": _money(growth),
+            "share_of_parent_usd_pct": _pct(base + growth, total)},
+        "returns_after_cache_expired_by_gap": {
+            "label": "misses with a gap longer than the TTL, any cause; measured",
+            "count": len(over),
+            "by_gap": {g: {"misses": len(gaps[g]), "tokens_rewritten": sum(r["tokens"] for r in gaps[g]),
+                           "usd_spent": _money(sum(r["spend"] or 0 for r in gaps[g]))}
+                       for g in gap_order if gaps.get(g)},
+            "gap_hours": dist([r["gap"] / 3600.0 for r in over], 1),
+            "context_tokens_at_return": dist([r["prev_prompt"] for r in over]),
+        },
+        "one_hour_cache_ttl": {
+            "label": ("estimated; the harness default for the main conversation on a subscription within plan "
+                      "usage (per https://code.claude.com/docs/en/prompt-caching, 'Which TTL each request gets')"),
+            "usd_1h_write_premium_paid": _money(premium),
+            "returns_after_5_to_60_min_that_read_the_cache": returns_5_60,
+            "usd_saved_on_those_returns": _money(saved),
+            "net_usd": _money(saved - premium),
+            "assumption": ("with a 5-minute TTL, every cache read on a request 5-60 min after the previous one "
+                           "would have been a 5-minute write instead (an upper bound: part of the prefix may "
+                           "still have been cached by another session); every 1-hour write would have cost the "
+                           "5-minute price"),
+        },
+    }
+
+
+# --------------------------------------------------------------------------- what fills the context
+
+FILL_START = "start-up context (system prompt, tools, CLAUDE.md, first message)"
+FILL_AFTER = "context carried over after compaction or a rewrite (summary + start-up)"
+FILL_OUTPUT = "model output (replies, tool calls, thinking)"
+FILL_REST = "not attributed (byte-to-token shortfall, images, content not in the transcript)"
+
+
+def analyse_context_fill(runs, bytes_per_token):
+    """Which sources make up the prompt of every request (main chain of each session or spawn).
+
+    Each request's prompt is split into the start-up context and what was added since,
+    turn by turn: the measured growth between two requests is attributed to the previous
+    request's output tokens (measured) and to content recorded in between (tool results,
+    attachments, prompts; bytes / bytes-per-token, estimated). If the attributed total
+    exceeds the measured growth it is scaled down to it; a shortfall is 'not attributed'.
+    Compaction (or a shrinking prompt) restarts the split."""
+    comp_tot, growth_tot = Counter(), Counter()
+    raw_attr = measured = 0.0
+    covered = total_turns = images = 0
+    for run, turns in runs:
+        if not turns:
+            continue
+        total_turns += len(turns)
+        images += run["fill_images"]
+        chains = defaultdict(list)
+        for x in turns:
+            if x["ts"] is not None:
+                chains[(x["req"] or {}).get("qs")].append(x)
+        if not chains:
+            continue
+        chain = max(chains.values(), key=len)
+        covered += len(chain)
+        fill = run["fill"]
+        fts = [f[0] for f in fill]
+        comp = Counter({FILL_START: chain[0]["prompt"]})
+        comp_tot.update(comp)
+        for prev, cur in zip(chain, chain[1:]):
+            delta = cur["prompt"] - prev["prompt"]
+            if delta < 0 or any(prev["ts"] <= c <= cur["ts"] for c in run["compact_ts"]):
+                comp = Counter({FILL_AFTER: cur["prompt"]})
+            else:
+                add = Counter()
+                for _, key, n in fill[bisect.bisect_right(fts, prev["ts"]):bisect.bisect_right(fts, cur["ts"])]:
+                    add[key] += n / bytes_per_token
+                out_t = float(prev["output"])
+                raw = out_t + sum(add.values())
+                raw_attr += raw
+                measured += delta
+                rest = 0.0
+                if raw > delta:
+                    f = delta / raw
+                    add = Counter({k: v * f for k, v in add.items()})
+                    out_t *= f
+                else:
+                    rest = delta - raw
+                add[FILL_OUTPUT] += out_t
+                add[FILL_REST] += rest
+                comp.update(add)
+                growth_tot.update(add)
+            comp_tot.update(comp)
+    # Names: built-in tools as they are; MCP and custom tools as placeholders ranked by size.
+    labels, n_mcp, n_other = {}, 0, 0
+    for key in sorted(comp_tot, key=lambda k: -comp_tot[k]):
+        if isinstance(key, str):
+            labels[key] = key
+        elif key[0] == "tool":
+            name = key[1]
+            if name in BUILTIN_TOOLS:
+                labels[key] = "tool results: " + name
+            elif not name:
+                labels[key] = "tool results: unknown tool"
+            elif name.startswith("mcp__"):
+                n_mcp += 1
+                labels[key] = "tool results: mcp-tool-%d" % n_mcp
+            else:
+                n_other += 1
+                labels[key] = "tool results: other-tool-%d" % n_other
+        else:
+            labels[key] = key[0]
+    all_in, all_growth = sum(comp_tot.values()), sum(growth_tot.values())
+    merged_in, merged_growth = Counter(), Counter()
+    for k, v in comp_tot.items():
+        merged_in[labels[k]] += v
+    for k, v in growth_tot.items():
+        merged_growth[labels.get(k, k if isinstance(k, str) else "other")] += v
+    tools_in = sum(v for k, v in merged_in.items() if k.startswith("tool results"))
+    return {
+        "label": ("estimated: measured prompt growth between requests, attributed to the previous output "
+                  "(measured tokens) and to the content recorded in between (bytes / %.2f bytes per token)"
+                  % bytes_per_token),
+        "requests_covered": covered, "requests_total": total_turns,
+        "prompt_tokens_covered": round(all_in),
+        "check_attributed_over_measured_growth": round(raw_attr / measured, 2) if measured else None,
+        "images_and_documents_not_sized": images,
+        "tool_results_share_of_input_pct": _pct(tools_in, all_in),
+        "sources": [{"source": k, "share_of_input_pct": _pct(v, all_in),
+                     "share_of_growth_pct": _pct(merged_growth.get(k, 0), all_growth),
+                     "tokens_added": round(merged_growth.get(k, 0))}
+                    for k, v in sorted(merged_in.items(), key=lambda kv: -kv[1])],
+        "how_to_read": ("share_of_input = share of all prompt tokens sent across the covered requests, so "
+                        "content added early in a long session weighs more; share_of_growth = share of the "
+                        "tokens added after the start-up context"),
+    }
+
+
+# --------------------------------------------------------------------------- the ranked summary
+
+ITEM_TEXT = {
+    "reads": ("Re-reading the conversation on every request (cache reads)", "ordinary work",
+              "Each request sends the whole conversation again; the cached part is billed at the cache-read "
+              "rate. It grows with session length.", None, None),
+    "output": ("Model output: replies, tool calls and thinking", "ordinary work",
+               "Output tokens of every request.", None, None),
+    "writes": ("Writing new content to the cache (and uncached input)", "ordinary work",
+               "Each request writes what was added since the previous one. Measured writes less the "
+               "re-writes and start-up writes listed as separate items.", None, None),
+    "returned_after_expiry": (
+        "Returning to a session after its cache expired", "avoidable",
+        "The first request after a gap longer than the cache TTL (1 h for the main conversation on a "
+        "subscription) writes the whole context again, whatever else changed.",
+        "Start a fresh session (/clear) instead of continuing, when the old context is not needed.",
+        "A fresh session starts at the size this session's first request had, and the old context is not "
+        "needed later. Covers the returning request only. Compacting instead does not avoid it: after a "
+        "break the summary request reads the history uncached (Claude Code prompt-caching docs)."),
+    "subagent_resumed_after_expiry": (
+        "Resuming a finished subagent after its 5-min cache expired", "avoidable",
+        "A subagent that had handed back (or ended its reply) was sent more work after more than 5 "
+        "minutes, so its context was written again.",
+        "Resume within 5 minutes of the hand-back (coordinator habit).",
+        "Resuming within 5 minutes would have read the context from cache. Starting a fresh subagent "
+        "instead pays its own first-request write and loses the context."),
+    "subagent_long_wait": (
+        "Subagent cache expired mid-run (a wait of more than 5 min)", "ordinary work",
+        "A subagent's next request came more than 5 minutes after the previous one, e.g. after a long "
+        "tool call.", None, None),
+    "tools_changed": (
+        "Tool list or system prompt changed mid-session", "avoidable",
+        "The request's tools+system shape changed while the cache was warm (e.g. an MCP server "
+        "connected, a plugin or deny rule changed, or an Agent SDK caller changed its options).",
+        "Keep tools and system prompt fixed within a session (user, Agent SDK caller or harness).",
+        "The change was not needed for the work; then the request would have read the cache."),
+    "model_changed": (
+        "Model switched mid-session", "avoidable",
+        "Each model has its own cache, so the first request on the new model writes the whole context.",
+        "Switch models at the start of a session or after a break, not mid-task.",
+        "The switch could have waited; then the request would have read the cache."),
+    "ttl_switch": (
+        "Cache TTL changed between two requests seconds apart", "avoidable",
+        "One request wrote the context with a 5-minute TTL and the next, seconds later, asked for a "
+        "1-hour TTL (or the reverse) and did not read it, so the context was written twice.",
+        "Harness change: use the same TTL on consecutive requests of a conversation.",
+        "With one TTL the second request would have read what the first had just written."),
+    "compaction": (
+        "Cache rebuilt after compaction", "ordinary work",
+        "Compaction replaces the history with a summary, so the next request writes the shorter "
+        "context. The summary request itself is not recorded and not counted.", None, None),
+    "earlier_changed": (
+        "Earlier messages changed (e.g. rewind, images or tool results removed)", "ordinary work",
+        "The request did not extend the previous one; the cause is not identified further. Not "
+        "counted as avoidable.", None, None),
+    "unexplained": (
+        "Cache miss with no identified cause", "ordinary work",
+        "No compaction, model, tools, TTL or gap explains it. Not counted as avoidable.", None, None),
+    "startup_rewrite": (
+        "Subagent start-up context written again on each spawn (issue #112089)", "avoidable",
+        "Every spawn writes the same start-up blocks (CLAUDE.md, memory index, git status) again, "
+        "because no cache breakpoint ends them.",
+        "Harness change: a cache breakpoint after the start-up blocks.",
+        "Only spawns whose identical predecessor in the same session had its first response back and "
+        "started at most 5 min earlier; the start-up tokens move from a 5-min write to a read."),
+}
+
+
+def _summary_group(r):
+    if r["who"] == "parent" and r["over"]:
+        return "returned_after_expiry"
+    if r["who"] == "subagent" and r["cls"] == RESUME_GT:
+        return "subagent_resumed_after_expiry"
+    if r["over"]:
+        return "subagent_long_wait"
+    return {"tools/system changed": "tools_changed", "model changed": "model_changed", TTL_SWITCH: "ttl_switch",
+            "compaction": "compaction", "earlier messages changed": "earlier_changed"}.get(r["cls"], "unexplained")
+
+
+def build_summary(r, miss_rows, parent_runs, sub_runs):
+    b = r["spend"]["bill"]
+    sb, pb = b["subagents"], b["parents"]
+    total = sb["usd_total"] + pb["usd_total"]
+    out = {"label": "spend recorded in local transcripts; dollars = API list prices, a proxy for usage"}
+    times = [x["ts"] for run in parent_runs.values() for x in run["in_range_turns"] if x["ts"] is not None] + \
+        [x["ts"] for m, run in sub_runs if m["in_range"] for x in run["turns"] if x["ts"] is not None]
+    unpriced = sum(sb["unpriced_tokens"].values()) + sum(pb["unpriced_tokens"].values())
+    out["total"] = {
+        "usd": _money(total), "tokens": sb["tokens_total"] + pb["tokens_total"],
+        "requests": sum(v["requests"] for v in sb["by_model"].values()) +
+        sum(v["requests"] for v in pb["by_model"].values()),
+        "parent_sessions": sum(1 for run in parent_runs.values() if run["in_range_turns"]),
+        "subagent_spawns": r["spawns"]["count"],
+        "first_date_utc": utc_date(min(times)) if times else None,
+        "last_date_utc": utc_date(max(times)) if times else None,
+        "unpriced_tokens": unpriced,
+        "requests_without_response": sb["requests_without_response"] + pb["requests_without_response"],
+    }
+    out["split"] = {"parent_sessions": {"usd": pb["usd_total"], "pct": _pct(pb["usd_total"], total)},
+                    "subagents": {"usd": sb["usd_total"], "pct": _pct(sb["usd_total"], total)}}
+
+    groups = defaultdict(list)
+    for row in miss_rows:
+        groups[_summary_group(row)].append(row)
+    items = []
+
+    def item(key, usd, tokens=None, count=None, avoidable=None, measure="measured", **extra):
+        title, kind, how, by, assumption = ITEM_TEXT[key]
+        d = {"key": key, "item": title, "usd": _money(usd), "pct_of_total": _pct(usd, total), "tokens": tokens,
+             "count": count, "kind": kind, "measure": measure, "how_it_arises": how}
+        if kind == "avoidable":
+            d.update({"avoidable_usd": avoidable if isinstance(avoidable, str) else _money(avoidable),
+                      "avoidable_measure": "estimated", "avoided_by": by, "assumption": assumption})
+        d.update(extra)
+        items.append(d)
+
+    miss_spend = sum(row["spend"] or 0 for row in miss_rows)
+    a = r["avoidable_startup_writes"]
+    st_usd = a.get("startup_write_usd_est", 0.0)
+    writes_in = sum(x["usd"][t] for x in (sb, pb) for t in ("input", "write_5m", "write_1h"))
+    item("reads", sb["usd"]["read"] + pb["usd"]["read"], sb["tokens"]["read"] + pb["tokens"]["read"],
+         parents_usd=pb["usd"]["read"], subagents_usd=sb["usd"]["read"])
+    item("output", sb["usd"]["output"] + pb["usd"]["output"], sb["tokens"]["output"] + pb["tokens"]["output"],
+         parents_usd=pb["usd"]["output"], subagents_usd=sb["usd"]["output"])
+    one_h = r["parents"]["one_hour_cache_ttl"]
+    item("writes", max(writes_in - miss_spend - st_usd, 0.0), measure="estimated (measured writes less the "
+         "separately listed items)", one_hour_premium_usd=one_h["usd_1h_write_premium_paid"],
+         one_hour_net_usd=one_h["net_usd"])
+    for key in ("returned_after_expiry", "subagent_resumed_after_expiry", "subagent_long_wait", "tools_changed",
+                "model_changed", "ttl_switch", "compaction", "earlier_changed", "unexplained"):
+        rows = groups.get(key)
+        if not rows:
+            continue
+        spend = sum(x["spend"] or 0 for x in rows)
+        extra = sum(x["usd"] or 0 for x in rows)
+        common = {"tokens": sum(x["tokens"] for x in rows), "count": len(rows),
+                  "measure": "measured (tokens x list price); cause inferred from records",
+                  "gap_hours_median": round(statistics.median([x["gap"] for x in rows]) / 3600.0, 2),
+                  "unpriced": sum(1 for x in rows if x["spend"] is None),
+                  "by_request_source": dict(Counter(x["source"] for x in rows))}
+
+        def fresh(rows_):
+            return sum(min(x["tokens"], max(x["prev_prompt"] - x["first_prompt"], 0)) * x["wprice"] / 1e6
+                       for x in rows_ if x["wprice"] is not None)
+        if key == "returned_after_expiry":
+            item(key, spend, avoidable=fresh(rows), usd_if_cache_had_been_warm=_money(extra), **common)
+        elif key == "subagent_resumed_after_expiry":
+            item(key, spend, avoidable=extra, usd_avoided_by_fresh_spawn_instead=_money(fresh(rows)), **common)
+        elif ITEM_TEXT[key][1] == "avoidable":
+            item(key, spend, avoidable=extra, **common)
+        else:
+            item(key, spend, **common)
+    cons = a["conservative"]
+    if r["spawns"]["count"] and st_usd:
+        item("startup_rewrite", st_usd, a.get("startup_tokens_written_total_est"), r["spawns"]["count"],
+             avoidable=cons["usd"], measure="estimated (start-up tokens from byte share)",
+             spawns_in_avoidable_figure=cons["spawns_with_estimate"])
+    items.sort(key=lambda d: -d["usd"])
+    for i, d in enumerate(items):
+        d["rank"] = i + 1
+    out["items"] = items
+    avoid = sum(d["avoidable_usd"] for d in items if isinstance(d.get("avoidable_usd"), float))
+    out["avoidable_total"] = {"usd": _money(avoid), "pct_of_total": _pct(avoid, total),
+                              "note": "sum of the avoidable figures above, each under its own assumption"}
+    out["not_seen"] = [ITEM_TEXT[k][0] for k in ("returned_after_expiry", "subagent_resumed_after_expiry",
+                                                 "tools_changed", "model_changed", "ttl_switch")
+                       if not groups.get(k)]
+    return out
+
+
 # --------------------------------------------------------------------------- report
 
 def build_report(projects_dir, since_ts=None, now=None):
@@ -1264,9 +1750,15 @@ def build_report(projects_dir, since_ts=None, now=None):
     mt, mb = sum(s["msg_tokens"] for s in used), sum(s["msg_bytes"] for s in used)
     bpt = mb / mt if mt and mb else 3.0
     result["spend"] = analyse_spend(sub_runs, parent_runs, bpt, now=now)
+    miss_rows = result["spend"].pop("_miss_rows")
     result["spend"]["bytes_per_token_source"] = (
-        "measured on first requests (message bytes / message tokens)" if mt and mb
-        else "default 3.0 (no first requests to calibrate on)")
+        "measured on subagent first requests (message bytes / message tokens)" if mt and mb
+        else "default 3.0 (no subagent first requests to calibrate on)")
+    result["parents"] = analyse_parents(parent_runs, miss_rows)
+    result["context_fill"] = analyse_context_fill(
+        [(run, run["in_range_turns"]) for run in parent_runs.values()] +
+        [(run, run["turns"]) for m, run in sub_runs if m["in_range"]], bpt)
+    result["summary"] = build_summary(result, miss_rows, parent_runs, sub_runs)
     result["sources"] = dict(stats)
     run_at = datetime.fromtimestamp(now, timezone.utc) if now else datetime.now(timezone.utc)
     result["run_at_utc"] = run_at.strftime("%Y-%m-%d %H:%M")
@@ -1276,7 +1768,7 @@ def build_report(projects_dir, since_ts=None, now=None):
 
 # --------------------------------------------------------------------------- share block
 
-REPO_URL = "https://github.com/lizliu27/subagent-tax"
+REPO_URL = "https://github.com/lizliu27/claude-code-usage-audit"
 SHARE_HEADING = "Summary to share (safe to paste: numbers, UTC dates and the repo link only)"
 
 
@@ -1288,54 +1780,86 @@ def share_block(r):
     """A short plain-text summary for comparing machines. Only figures already in the report.
 
     Each line holds at most one '$', so GitHub does not read a pair as inline math. A figure that
-    cannot be computed here (no spawns, no request bodies, unpriced models) is 'n/a' with a reason,
-    never a zero."""
-    s, sp = r["spawns"], r["spend"]
+    cannot be computed here (no requests, no spawns, no request bodies, unpriced models) is 'n/a'
+    with a reason, never a zero."""
+    s, sp, sm = r["spawns"], r["spend"], r["summary"]
     b = sp["bill"]
     sb, pb = b["subagents"], b["parents"]
-    lines = ["subagent-tax results (%s)" % REPO_URL,
-             "- Run %s UTC. Dollars are API list prices, not what a subscription costs." % r["run_at_utc"]]
-    if s["count"]:
-        lines.append("- Subagent spawns: %s, %s to %s" % (f"{s['count']:,}", s["first_date_utc"], s["last_date_utc"]))
-    else:
-        lines.append("- Subagent spawns: none found")
+    t = sm["total"]
+    items = {d["key"]: d for d in sm["items"]}
+    lines = ["Claude Code usage audit (%s)" % REPO_URL,
+             "- Run %s UTC. Dollars are API list prices, a proxy: plans do not publish allowances in dollars "
+             "or tokens." % r["run_at_utc"]]
 
-    # Dollars are computable only if some subagent request was priced.
     def priced(x):
         return x["tokens_total"] > sum(x["unpriced_tokens"].values())
 
-    sub_priced = priced(sb)
+    all_priced = (priced(sb) or priced(pb)) and t["usd"] > 0
+    if not t["requests"]:
+        why_all = "no recorded requests"
+    elif priced(sb) or priced(pb):
+        why_all = "recorded spend rounds to zero"
+    else:
+        why_all = "models not in the price table"
+    if all_priced:
+        lines.append("- Recorded usage: %s over %s and %s, %s to %s%s" % (
+            _usd_str(t["usd"]), _plural(t["parent_sessions"], "parent session"),
+            _plural(t["subagent_spawns"], "subagent spawn"), t["first_date_utc"], t["last_date_utc"],
+            " (priced models only)" if t["unpriced_tokens"] else ""))
+        sp_ = sm["split"]
+        lines.append("- Split: parent sessions %s, subagents %s" % (
+            _fmt_pct(sp_["parent_sessions"]["pct"]), _fmt_pct(sp_["subagents"]["pct"])))
+        lines.append("- Ordinary work: re-reading context %s, writing new context %s, model output %s" % (
+            _fmt_pct(items["reads"]["pct_of_total"]), _fmt_pct(items["writes"]["pct_of_total"]),
+            _fmt_pct(items["output"]["pct_of_total"])))
+        lt = r["parents"]["longest_tenth_of_sessions"]
+        lr = sp["context_growth"]["spawns_over_50_turns"]
+        lines.append("- Longest tenth of parent sessions: %s; subagent spawns over 50 turns: %s" % (
+            "%s of parent spend" % _fmt_pct(lt["share_of_parent_usd_pct"]) if lt["sessions"] and priced(pb)
+            else "n/a (no priced parent sessions)",
+            "%s of subagent spend" % _fmt_pct(lr["share_of_subagent_usd_pct"]) if s["count"] and priced(sb)
+            else "n/a (no priced spawns)"))
+        ex = items.get("returned_after_expiry")
+        if ex:
+            lines.append("- Returns to a session after its cache expired: %d (median gap %s), %s of usage"
+                         % (ex["count"], _fmt_gap(ex["gap_hours_median"]), _fmt_pct(ex["pct_of_total"])))
+            lines.append("- Avoidable by a fresh session instead (if the old context was not needed): at most %s"
+                         % _usd_str(ex["avoidable_usd"]))
+        else:
+            lines.append("- Returns to a session after its cache expired: none found")
+    else:
+        lines.append("- Recorded usage: n/a (%s)" % why_all)
+        lines.append("- Returns to a session after its cache expired: n/a (%s)" % why_all)
+
+    # Subagent resumes (dollars only if some subagent request was priced).
     if not s["count"]:
         why = "no spawns"
     elif not sb["tokens_total"]:
         why = "no recorded subagent responses"
     else:
         why = "subagent models not in the price table"
-    partial = " (priced models only)" if sb["unpriced_tokens"] else ""
-
-    if sub_priced:
-        pct = b["subagent_share_of_usd_pct"]
-        parents_unpriced = pb["tokens_total"] > 0 and not priced(pb)
-        share = ("share of all spend n/a (parent-session models not in the price table)" if parents_unpriced
-                 else "%s%% of all spend recorded in local transcripts%s" % (
-                     pct, " (parent sessions: priced models only)" if pb["unpriced_tokens"] else ""))
-        lines.append("- Subagent spend: %s%s, %s" % (_usd_str(sb["usd_total"]), partial, share))
-        lr = sp["context_growth"]["spawns_over_50_turns"]
-        lines.append("- Spawns with more than 50 turns: %d of %d, %s%% of subagent dollars"
-                     % (lr["spawns"], lr["of_spawns"], lr["share_of_subagent_usd_pct"]))
+    if priced(sb):
         v = sp["mid_run_misses"]["subagents"]["options"]["resume_within_5_min"]
-        lines.append("- Subagents resumed after their 5-min cache expired: %d, %s extra, %s%% of subagent dollars"
-                     % (v["resumes_after_ttl"], _usd_str(v["usd_avoidable"]), v["share_of_subagent_usd_pct"]))
+        lines.append("- Subagents resumed after their 5-min cache expired: %d, %s avoidable by resuming sooner"
+                     % (v["resumes_after_ttl"], _usd_str(v["usd_avoidable"])))
     else:
-        lines.append("- Subagent spend: n/a (%s)" % why)
-        lines.append("- Spawns with more than 50 turns: n/a (%s)" % why)
         lines.append("- Subagents resumed after their 5-min cache expired: n/a (%s)" % why)
+    other = [items[k] for k in ("tools_changed", "model_changed", "ttl_switch") if k in items]
+    if not all_priced:
+        lines.append("- Other avoidable cache misses (tools, model or TTL changed mid-session): n/a (%s)" % why_all)
+    elif other:
+        lines.append("- Other avoidable cache misses (tools, model or TTL changed mid-session): %d, %s"
+                     % (sum(d["count"] for d in other), _usd_str(sum(d["avoidable_usd"] for d in other))))
+    else:
+        lines.append("- Other avoidable cache misses (tools, model or TTL changed mid-session): none found")
 
     # Start-up re-write (issue #112089): the conservative estimate, plus the median start-up size.
     has_body = bool(s["evidence"].get("request-body"))
     cons = r["avoidable_startup_writes"]["conservative"]
-    label = "- Start-up context re-write avoidable with a cache breakpoint (anthropics/claude-code#112089): "
-    if not has_body:
+    label = "- Subagent start-up re-write avoidable with a cache breakpoint (anthropics/claude-code#112089): "
+    if not s["count"]:
+        lines.append(label + "n/a (no spawns)")
+    elif not has_body:
         lines.append(label + "n/a (no request bodies recorded)")
     elif isinstance(cons["usd"], str):
         lines.append(label + ("n/a (no spawn followed an identical finished one within 5 min in the same session)"
@@ -1351,9 +1875,18 @@ def share_block(r):
         size = "%s bytes" % f"{sb_bytes['median']:,}"
         if st_tok.get("n"):
             size += " (about %s tokens)" % f"{st_tok['median']:,}"
-        lines.append("- Median start-up context per spawn: " + size)
+        lines.append("- Median subagent start-up context: " + size)
     else:
-        lines.append("- Median start-up context per spawn: n/a (no request bodies recorded)")
+        lines.append("- Median subagent start-up context: n/a (%s)" % ("no spawns" if not s["count"]
+                                                                      else "no request bodies recorded"))
+    cf = r["context_fill"]
+    srcs = {x["source"]: x["share_of_input_pct"] for x in cf["sources"]}
+    if srcs:
+        lines.append("- Context sent, by source (estimated): start-up %s, tool results %s, model output %s"
+                     % (_fmt_pct(srcs.get(FILL_START, 0.0)), _fmt_pct(cf["tool_results_share_of_input_pct"]),
+                        _fmt_pct(srcs.get(FILL_OUTPUT, 0.0))))
+    else:
+        lines.append("- Context sent, by source: n/a (no recorded requests)")
     return "\n".join(lines)
 
 
@@ -1377,29 +1910,306 @@ def _fmt_usd(v):
     return v if isinstance(v, str) else "$%.2f" % v
 
 
-def print_text(r):
+def _plural(n, word):
+    return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
+def _fmt_pct(v):
+    return "n/a" if v is None else "%s%%" % v
+
+
+ALLOWANCE_NOTE = (
+    "Dollars are API list prices, used here as a proxy. Anthropic's documentation does not publish how a "
+    "subscription's usage limits convert from tokens or dollars: it lists what affects usage (conversation "
+    "length, model, effort, tools, files) and says cached content counts less when reused and that the first "
+    "message after a long break counts that content in full again. So the ranking and the relative size of "
+    "items are a guide; the dollar figures are not a share of your allowance.")
+
+
+def print_summary(r):
     p = print
-    s = r["spawns"]
-    p("subagent-tax  (run at %s UTC; all dates UTC)" % r["run_at_utc"])
+    s = r["summary"]
+    t = s["total"]
+    p("What is eating your Claude Code usage  (claude-code-usage-audit, run at %s UTC; all dates UTC)" % r["run_at_utc"])
     p("=" * 72)
+    if not t["requests"]:
+        p("No recorded requests found.")
+        return
+    p("Recorded usage [measured]: %s at API list prices, %s tokens, %s requests," % (
+        _fmt_usd(t["usd"]), f"{t['tokens']:,}", f"{t['requests']:,}"))
+    p("  %d parent sessions and %d subagent spawns, %s to %s" % (
+        t["parent_sessions"], t["subagent_spawns"], t["first_date_utc"], t["last_date_utc"]))
+    sp = s["split"]
+    p("  parent sessions %s (%s), subagents %s (%s)" % (
+        _fmt_usd(sp["parent_sessions"]["usd"]), _fmt_pct(sp["parent_sessions"]["pct"]),
+        _fmt_usd(sp["subagents"]["usd"]), _fmt_pct(sp["subagents"]["pct"])))
+    if t["unpriced_tokens"]:
+        p("  not priced: %s tokens on models not in the price table" % f"{t['unpriced_tokens']:,}")
+    p("  not priced: %d requests with no recorded response; side requests that leave no record "
+      "(e.g. compaction summaries) are not included" % t["requests_without_response"])
+    p("  dollars are a proxy for a subscription allowance (see 'Usage allowance' at the end)")
+    p("")
+    p("Ranked by size (share of recorded usage). Spend is not waste: only items marked AVOIDABLE name a "
+      "change that avoids part of them.")
+    for d in s["items"]:
+        head = "%2d. %10s %6s  %s" % (d["rank"], _fmt_usd(d["usd"]), _fmt_pct(d["pct_of_total"]), d["item"])
+        if d.get("count") and d["key"] != "startup_rewrite":
+            head += " (%s, median gap %s)" % (_plural(d["count"], "time"), _fmt_gap(d["gap_hours_median"]))
+        elif d["key"] == "startup_rewrite":
+            head += " (%d spawns)" % d["count"]
+        p(head)
+        if d["kind"] == "avoidable":
+            p("      AVOIDABLE [spend %s; avoidable part estimated]: %s%s, by: %s" % (
+                d["measure"].split(" ")[0], "at most " if d["key"] == "returned_after_expiry" else "",
+                _fmt_usd(d["avoidable_usd"]), d["avoided_by"]))
+            p("      assumption: " + d["assumption"])
+            if "usd_if_cache_had_been_warm" in d:
+                p("      for comparison: had the cache still been warm it would have cost %s less; no habit "
+                  "achieves that for gaps of hours" % _fmt_usd(d["usd_if_cache_had_been_warm"]))
+            if "usd_avoided_by_fresh_spawn_instead" in d:
+                p("      alternative: a fresh subagent instead of the resume would have saved at most %s"
+                  % _fmt_usd(d["usd_avoided_by_fresh_spawn_instead"]))
+        else:
+            p("      ordinary work [%s]: %s" % (d["measure"], d["how_it_arises"]))
+        if "parents_usd" in d:
+            p("      parent sessions %s, subagents %s" % (_fmt_usd(d["parents_usd"]), _fmt_usd(d["subagents_usd"])))
+        if d["key"] == "writes" and d.get("one_hour_premium_usd") is not None:
+            net = d["one_hour_net_usd"]
+            p("      includes the 1-hour cache write premium on parent sessions, %s; the 1-hour TTL %s here "
+              "(estimated; see A.5)" % (_fmt_usd(d["one_hour_premium_usd"]),
+                                        "saved up to %s more than it cost" % _fmt_usd(net) if net >= 0
+                                        else "cost %s more than it saved" % _fmt_usd(-net)))
+    a = s["avoidable_total"]
+    p("Avoidable items together: at most %s (%s of recorded usage), each under its own assumption."
+      % (_fmt_usd(a["usd"]), _fmt_pct(a["pct_of_total"])))
+    if s["not_seen"]:
+        p("Not seen here: " + "; ".join(s["not_seen"]) + ".")
+    cf = r["context_fill"]
+    if cf["sources"]:
+        top = ", ".join("%s %s" % (x["source"].split(" (")[0], _fmt_pct(x["share_of_input_pct"]))
+                        for x in cf["sources"][:6])
+        p("")
+        p("What the re-sent context is made of [estimated; section B]: " + top)
+
+
+def _fmt_gap(hours):
+    if hours is None:
+        return "n/a"
+    return "%.1f h" % hours if hours >= 1 else "%d min" % round(hours * 60)
+
+
+def print_text(r):
+    print_summary(r)
+    print_parents(r)
+    print_fill(r["context_fill"])
+    print_subagents(r)
+    print_startup(r)
+    p = print
+    sp = r["spend"]
+    p("")
+    p("Usage allowance")
+    p("-" * 72)
+    p(ALLOWANCE_NOTE)
+    p("Prices: %s" % sp["prices_source"])
+    p("  %s" % sp["pricing_note"])
+    p("Token-size estimates use %.2f UTF-8 bytes per token (%s)."
+      % (sp["bytes_per_token_used"], sp["bytes_per_token_source"]))
+    p("Sources: %s" % r["sources"])
+    if r["unfamiliar_record_count"]:
+        p("Records of unfamiliar types in subagent files (ignored; names not printed): %d"
+          % r["unfamiliar_record_count"])
+    p("--since rule: %s" % r["since_rule"])
+    p("")
+    p(SHARE_HEADING)
+    p("=" * 72)
+    p(r["share_block"])
+
+
+def _print_bill(x, who):
+    p = print
+    p("  %-9s $%.2f, %s tokens" % (who, x["usd_total"], f"{x['tokens_total']:,}"))
+    p("     by type: " + ", ".join("%s $%.2f (%s tok)" % (t, x["usd"][t], f"{x['tokens'][t]:,}")
+                                  for t in TOKEN_TYPES))
+    for m, v in sorted(x["by_model"].items()):
+        p("     %-18s $%.2f over %d requests" % (m, v["usd_total"], v["requests"]))
+    if who == "subagents":
+        for ph, v in x["by_phase"].items():
+            p("     phase %-14s $%.2f, %s tokens, %d requests" % (ph, v["usd"], f"{v['tokens']:,}", v["requests"]))
+    for src, v in x.get("by_request_source", {}).items():
+        p("     source %-13s $%.2f, %d requests" % (src, v["usd"], v["requests"]))
+    if x["unpriced_tokens"]:
+        p("     (unpriced: %s)" % ", ".join("%s %s tokens" % (m, f"{t:,}") for m, t in x["unpriced_tokens"].items()))
+    p("     requests with no recorded response (not priced): %d" % x["requests_without_response"])
+
+
+def _print_misses(x, who):
+    p = print
+    p("  %-9s %d misses, %s tokens re-written, $%.2f extra over a cache read; %d of them with a gap over the TTL%s"
+      % (who, x["count"], f"{x['rewritten_tokens']:,}", x["extra_usd_vs_cache_read"],
+         x["misses_with_gap_over_ttl_any_cause"],
+         " (unpriced misses: %d)" % x["unpriced_misses"] if x["unpriced_misses"] else ""))
+    for cname, v in x["by_cause"].items():
+        p("     %-62s %3d, %s tok, $%.2f, also gap>TTL %d, gap s %s (median %.1f h)"
+          % (cname, v["count"], f"{v['rewritten_tokens']:,}", v["extra_usd_vs_cache_read"],
+             v["also_gap_over_ttl"], fmt_dist(v["gap_seconds"]), v["gap_hours_median"]))
+
+
+def print_parents(r):
+    p = print
+    sp, pa = r["spend"], r["parents"]
+    p("")
+    p("A. Parent sessions")
+    p("-" * 72)
+    p("1. Bill [%s]" % sp["bill"]["label"])
+    _print_bill(sp["bill"]["parents"], "parents")
+    p("2. Context growth [%s]" % pa["label"])
+    p("  sessions: %d; requests per session %s" % (pa["sessions"], fmt_dist(pa["turns_per_session"])))
+    for k, v in pa["cache_read_per_turn_by_turn_index"].items():
+        p("  cache read on request %-8s %s" % (k, fmt_dist(v)))
+    for k, v in pa["cost_by_turn_count"].items():
+        p("  sessions with %-8s requests: %3d sessions, $%.2f (%s of parent $), per session %s"
+          % (k, v["sessions"], v["usd"], _fmt_pct(v["share_of_parent_usd_pct"]), fmt_money_dist(v["usd_per_session"])))
+    lt = pa["longest_tenth_of_sessions"]
+    if lt["sessions"]:
+        p("  longest tenth of sessions: %d of %d (%d requests or more), %s of parent $"
+          % (lt["sessions"], lt["of_sessions"], lt["min_turns"], _fmt_pct(lt["share_of_parent_usd_pct"])))
+    rr = pa["rereading_usd"]
+    p("  cache reads on later requests: $%.2f (%s of parent $): first-request prefix $%.2f, accumulated "
+      "context $%.2f" % (rr["later_turn_cache_reads_total"], _fmt_pct(rr["share_of_parent_usd_pct"]),
+                         rr["of_which_first_request_prefix"], rr["of_which_accumulated_context"]))
+    mm = sp["mid_run_misses"]
+    p("3. Mid-session cache misses [%s]" % mm["label"])
+    p("  rule: %s" % mm["rule"])
+    p("  cause order: %s" % mm["cause_order"])
+    _print_misses(mm["parents"], "parents")
+    g = pa["returns_after_cache_expired_by_gap"]
+    p("4. Returns after the cache expired [%s]: %d (the summary's item; any cause)" % (g["label"], g["count"]))
+    if g["count"]:
+        p("  gap hours %s" % fmt_dist(g["gap_hours"]).replace("median ", "median ", 1))
+        p("  context at return, tokens %s" % fmt_dist(g["context_tokens_at_return"]))
+        for k, v in g["by_gap"].items():
+            p("  gap %-12s %3d misses, %s tokens re-written, $%.2f spent"
+              % (k, v["misses"], f"{v['tokens_rewritten']:,}", v["usd_spent"]))
+        p("  the alternatives: continuing re-writes the whole context once; /clear starts at the start-up "
+          "size and loses the context; /compact after a break reads the whole history uncached to summarise "
+          "it, so it does not avoid the cost (Claude Code prompt-caching docs)")
+    o = pa["one_hour_cache_ttl"]
+    p("5. One-hour cache TTL on parent sessions [%s]" % o["label"])
+    p("  1-hour write premium paid $%.2f; %d returns 5-60 min later read the cache, saving $%.2f; net $%.2f"
+      % (o["usd_1h_write_premium_paid"], o["returns_after_5_to_60_min_that_read_the_cache"],
+         o["usd_saved_on_those_returns"], o["net_usd"]))
+    p("  assumption: %s" % o["assumption"])
+
+
+def print_fill(cf):
+    p = print
+    p("")
+    p("B. What fills the context (all sessions and spawns)")
+    p("-" * 72)
+    p("[%s]" % cf["label"])
+    if not cf["sources"]:
+        p("  n/a (no requests)")
+        return
+    p("  requests covered: %d of %d (main request chain of each session or spawn); prompt tokens covered: %s"
+      % (cf["requests_covered"], cf["requests_total"], f"{cf['prompt_tokens_covered']:,}"))
+    p("  check: attributed / measured growth = %s (1.00 = every added token attributed; the shortfall is "
+      "shown as 'not attributed')" % cf["check_attributed_over_measured_growth"])
+    p("  images and documents (not sized; their tokens fall in 'not attributed'): %d"
+      % cf["images_and_documents_not_sized"])
+    p("  %-74s %8s %8s" % ("source", "input", "growth"))
+    for x in cf["sources"]:
+        if (x["share_of_input_pct"] or 0) < 0.1 and (x["share_of_growth_pct"] or 0) < 0.1:
+            continue
+        p("  %-74s %8s %8s" % (x["source"], _fmt_pct(x["share_of_input_pct"]), _fmt_pct(x["share_of_growth_pct"])))
+    p("  (sources under 0.1% of both are omitted here; --json lists all)")
+    p("  how to read: %s" % cf["how_to_read"])
+
+
+def print_subagents(r):
+    p = print
+    sp = r["spend"]
+    b = sp["bill"]
+    p("")
+    p("C. Subagents")
+    p("-" * 72)
     if r.get("note"):
         p("NOTE: " + r["note"])
-    p("Subagent spawns: %d (%s to %s)" % (s["count"], s["first_date_utc"], s["last_date_utc"]))
-    p("Evidence per spawn: %s" % s["evidence"])
-    p("Projects: %s" % s["projects"])
+    s = r["spawns"]
+    p("Spawns: %d (%s to %s); projects: %s" % (s["count"], s["first_date_utc"], s["last_date_utc"], s["projects"]))
     p("Claude Code versions: %s" % s["claude_code_versions"])
+    p("Record types in subagent files: %s" % r["record_types_in_subagent_files"])
+    p("1. Bill [%s]" % b["label"])
+    _print_bill(b["subagents"], "subagents")
+    p("  subagent share of spend recorded in local transcripts: %s of dollars, %s of tokens"
+      % (_fmt_pct(b["subagent_share_of_usd_pct"]), _fmt_pct(b["subagent_share_of_tokens_pct"])))
+    p("  not covered: %s" % b["not_covered"])
+    g = sp["context_growth"]
+    p("2. Context growth [%s]" % g["label"])
+    p("  turns per spawn %s" % fmt_dist(g["turns_per_spawn"]))
+    for k, v in g["cache_read_per_turn_by_turn_index"].items():
+        p("  cache read on turn %-6s %s" % (k, fmt_dist(v)))
+    for k, v in g["cost_by_turn_count"].items():
+        p("  spawns with %-6s turns: %3d spawns, $%.2f (%s of subagent $), per spawn %s"
+          % (k, v["spawns"], v["usd"], _fmt_pct(v["share_of_subagent_usd_pct"]), fmt_money_dist(v["usd_per_spawn"])))
+    lr = g["spawns_over_50_turns"]
+    p("  spawns with more than 50 turns: %d of %d spawns, %s of subagent $"
+      % (lr["spawns"], lr["of_spawns"], _fmt_pct(lr["share_of_subagent_usd_pct"])))
+    rr = g["rereading_usd"]
+    p("  cache reads on later turns: $%.2f (%s of subagent $): first-request prefix $%.2f, "
+      "accumulated context $%.2f" % (rr["later_turn_cache_reads_total"], _fmt_pct(rr["share_of_subagent_usd_pct"]),
+                                     rr["of_which_first_request_prefix"], rr["of_which_accumulated_context"]))
+    mm = sp["mid_run_misses"]
+    p("3. Mid-run cache misses [%s] (rule and cause order as in A.3)" % mm["label"])
+    _print_misses(mm["subagents"], "subagents")
+    o = mm["subagents"]["options"]
+    v = o["resume_within_5_min"]
+    p("  option resume within 5 min [%s]: %d resumes, %s tokens, %s (%s of subagent $)"
+      % (v["label"], v["resumes_after_ttl"], f"{v['tokens_rewritten']:,}", _fmt_usd(v["usd_avoidable"]),
+         _fmt_pct(v["share_of_subagent_usd_pct"])))
+    p("      assumption: %s" % v["assumption"])
+    v = o["one_hour_ttl_for_all_subagent_writes"]
+    p("  option 1h TTL on all subagent writes [%s]: saves $%.2f, 1h premium on remaining writes $%.2f, net $%.2f"
+      % (v["label"], v["usd_saved_on_misses_with_gap_5m_to_1h"],
+         v["usd_extra_1h_premium_on_remaining_writes"], v["net_usd"]))
+    v = o["one_hour_ttl_on_finishing_request_only"]
+    p("  option 1h TTL on the finishing request only [%s]: %d resumes, saves $%.2f, costs $%.2f, net $%.2f"
+      % (v["label"], v["resumes_5m_to_1h"], v["usd_saved"], v["usd_extra"], v["net_usd"]))
+    p("      assumption: %s" % v["assumption"])
+    h = sp["hand_back"]
+    p("4. Hand-back [%s]" % h["label"])
+    p("  spawns with a report: %d" % h["spawns_with_report"])
+    p("  report tokens   %s" % fmt_dist(h["report_tokens_est"]))
+    p("  spawn tokens    %s" % fmt_dist(h["spawn_tokens"]))
+    p("  spawn dollars   %s" % fmt_money_dist(h["spawn_usd"]))
+    p("  spawn tokens per report token %s" % fmt_dist(h["spawn_tokens_per_report_token"]))
+    p("  note: %s" % h["note"])
+    d = sp["duplicate_reads"]
+    p("5. Duplicate reads [%s]" % d["label"])
+    p("  subagent Read calls: %d (%d with offset or limit)"
+      % (d["subagent_read_calls"], d["subagent_read_calls_with_offset_or_limit"]))
+    for k in ("already_read_by_parent_before_spawn", "already_read_by_an_earlier_sibling"):
+        v = d[k]
+        p("  %-38s %d reads (%d whole-file, %d partial), ~%s tokens, ~$%.2f; same file, other range "
+          "(not counted): %d" % (k, v["reads"], v["whole_file"], v["partial"], f"{v['tokens']:,}", v["usd"],
+                                 v["same_file_other_range_not_counted"]))
+    p("  cost model: %s" % d["cost_model"])
+    e = sp["endings"]
+    p("6. Endings [%s]" % e["label"])
+    for k, v in e["by_kind"].items():
+        p("  %-64s %3d spawns, $%.2f, parent saw: %s" % (k, v["spawns"], v["usd"], v["parent_notification_status"]))
+
+
+def print_startup(r):
+    p = print
+    s = r["spawns"]
+    p("")
+    p("D. Subagent start-up context written again on each spawn (issue #112089)")
+    p("-" * 72)
+    p("Evidence per spawn: %s" % s["evidence"])
     p("Cache write TTL on first request: %s" % s["write_ttl"])
     for k, v in s["cache_points_on_first_request"].items():
         p("Cache breakpoints [%s]: %d" % (k, v))
     p("First requests with a breakpoint before the brief: %d" % s["first_requests_with_breakpoint_before_brief"])
-    p("Record types in subagent files: %s" % r["record_types_in_subagent_files"])
-    if r["unfamiliar_record_count"]:
-        p("Records of unfamiliar types (ignored; names not printed): %d" % r["unfamiliar_record_count"])
-    p("Sources: %s" % r["sources"])
-    p("--since rule: %s" % r["since_rule"])
-    p("")
-    p("A. Start-up context re-written on each spawn (v1; issue #112089)")
-    p("-" * 72)
     p("First request [measured]")
     fr = r["first_request"]
     for label, b in (("all", fr["all"]), ("read = 0", fr["read_zero"]), ("read > 0", fr["read_positive"])):
@@ -1450,6 +2260,8 @@ def print_text(r):
     a = r["avoidable_startup_writes"]
     p("Avoidable start-up writes [%s]" % a["label"])
     p("  first-request cache writes, total [measured]: %s" % f"{a['first_request_cache_write_total']:,}")
+    p("  start-up blocks written on first requests [estimated]: %s tokens, %s"
+      % (f"{a['startup_tokens_written_total_est']:,}", _fmt_usd(a["startup_write_usd_est"])))
     for k in ("conservative", "same_project_5m", "wider_scenario"):
         v = a[k]
         line = "  %-16s %s tokens, %s over %d spawns (%d with estimate)" % (
@@ -1463,111 +2275,10 @@ def print_text(r):
         p("      %s" % v["assumption"])
     p("  wider scenario, start-up blocks only: %s tokens" % _fmt_tokens(a["wider_scenario_startup_only_tokens"]))
     p("  %s" % a["note"])
-    print_spend(r["spend"])
-    p("")
-    p(SHARE_HEADING)
-    p("=" * 72)
-    p(r["share_block"])
-
-
-def print_spend(sp):
-    p = print
-    b = sp["bill"]
-    p("")
-    p("B. Where the subagent spend goes")
-    p("-" * 72)
-    p("Prices: %s" % sp["prices_source"])
-    p("  %s" % sp["pricing_note"])
-    p("1. Bill [%s]" % b["label"])
-    for who in ("subagents", "parents"):
-        x = b[who]
-        p("  %-9s $%.2f, %s tokens" % (who, x["usd_total"], f"{x['tokens_total']:,}"))
-        p("     by type: " + ", ".join("%s $%.2f (%s tok)" % (t, x["usd"][t], f"{x['tokens'][t]:,}")
-                                      for t in TOKEN_TYPES))
-        for m, v in sorted(x["by_model"].items()):
-            p("     %-18s $%.2f over %d requests" % (m, v["usd_total"], v["requests"]))
-        for ph, v in x["by_phase"].items():
-            p("     phase %-14s $%.2f, %s tokens, %d requests" % (ph, v["usd"], f"{v['tokens']:,}", v["requests"]))
-        for src, v in x.get("by_request_source", {}).items():
-            p("     source %-13s $%.2f, %d requests" % (src, v["usd"], v["requests"]))
-        if x["unpriced_tokens"]:
-            p("     (unpriced: %s)" % ", ".join("%s %s tokens" % (m, f"{t:,}") for m, t in x["unpriced_tokens"].items()))
-        p("     requests with no recorded response (not priced): %d" % x["requests_without_response"])
-    p("  subagent share of spend recorded in local transcripts: %s%% of dollars, %s%% of tokens"
-      % (b["subagent_share_of_usd_pct"], b["subagent_share_of_tokens_pct"]))
-    p("  not covered: %s" % b["not_covered"])
-    g = sp["context_growth"]
-    p("2. Context growth [%s]" % g["label"])
-    p("  turns per spawn %s" % fmt_dist(g["turns_per_spawn"]))
-    for k, v in g["cache_read_per_turn_by_turn_index"].items():
-        p("  cache read on turn %-6s %s" % (k, fmt_dist(v)))
-    for k, v in g["cost_by_turn_count"].items():
-        p("  spawns with %-6s turns: %3d spawns, $%.2f (%s%% of subagent $), per spawn %s"
-          % (k, v["spawns"], v["usd"], v["share_of_subagent_usd_pct"], fmt_money_dist(v["usd_per_spawn"])))
-    lr = g["spawns_over_50_turns"]
-    p("  spawns with more than 50 turns: %d of %d spawns, %s%% of subagent $"
-      % (lr["spawns"], lr["of_spawns"], lr["share_of_subagent_usd_pct"]))
-    rr = g["rereading_usd"]
-    p("  cache reads on later turns: $%.2f (%s%% of subagent $): first-request prefix $%.2f, "
-      "accumulated context $%.2f" % (rr["later_turn_cache_reads_total"], rr["share_of_subagent_usd_pct"],
-                                     rr["of_which_first_request_prefix"], rr["of_which_accumulated_context"]))
-    mm = sp["mid_run_misses"]
-    p("3. Mid-run cache misses [%s]" % mm["label"])
-    p("  rule: %s" % mm["rule"])
-    p("  cause order: %s" % mm["cause_order"])
-    for who in ("subagents", "parents"):
-        x = mm[who]
-        p("  %-9s %d misses, %s tokens re-written, $%.2f extra; %d of them with a gap over the TTL%s"
-          % (who, x["count"], f"{x['rewritten_tokens']:,}", x["extra_usd_vs_cache_read"],
-             x["misses_with_gap_over_ttl_any_cause"],
-             " (unpriced misses: %d)" % x["unpriced_misses"] if x["unpriced_misses"] else ""))
-        for cname, v in x["by_cause"].items():
-            p("     %-62s %3d, %s tok, $%.2f, also gap>TTL %d, gap s %s (median %.1f h)"
-              % (cname, v["count"], f"{v['rewritten_tokens']:,}", v["extra_usd_vs_cache_read"],
-                 v["also_gap_over_ttl"], fmt_dist(v["gap_seconds"]), v["gap_hours_median"]))
-    o = mm["subagents"]["options"]
-    v = o["resume_within_5_min"]
-    p("  option resume within 5 min [%s]: %d resumes, %s tokens, %s (%s%% of subagent $)"
-      % (v["label"], v["resumes_after_ttl"], f"{v['tokens_rewritten']:,}", _fmt_usd(v["usd_avoidable"]),
-         v["share_of_subagent_usd_pct"]))
-    p("      assumption: %s" % v["assumption"])
-    v = o["one_hour_ttl_for_all_subagent_writes"]
-    p("  option 1h TTL on all subagent writes [%s]: saves $%.2f, 1h premium on remaining writes $%.2f, net $%.2f"
-      % (v["label"], v["usd_saved_on_misses_with_gap_5m_to_1h"],
-         v["usd_extra_1h_premium_on_remaining_writes"], v["net_usd"]))
-    v = o["one_hour_ttl_on_finishing_request_only"]
-    p("  option 1h TTL on the finishing request only [%s]: %d resumes, saves $%.2f, costs $%.2f, net $%.2f"
-      % (v["label"], v["resumes_5m_to_1h"], v["usd_saved"], v["usd_extra"], v["net_usd"]))
-    p("      assumption: %s" % v["assumption"])
-    h = sp["hand_back"]
-    p("4. Hand-back [%s]" % h["label"])
-    p("  spawns with a report: %d" % h["spawns_with_report"])
-    p("  report tokens   %s" % fmt_dist(h["report_tokens_est"]))
-    p("  spawn tokens    %s" % fmt_dist(h["spawn_tokens"]))
-    p("  spawn dollars   %s" % fmt_money_dist(h["spawn_usd"]))
-    p("  spawn tokens per report token %s" % fmt_dist(h["spawn_tokens_per_report_token"]))
-    p("  note: %s" % h["note"])
-    d = sp["duplicate_reads"]
-    p("5. Duplicate reads [%s]" % d["label"])
-    p("  subagent Read calls: %d (%d with offset or limit)"
-      % (d["subagent_read_calls"], d["subagent_read_calls_with_offset_or_limit"]))
-    for k in ("already_read_by_parent_before_spawn", "already_read_by_an_earlier_sibling"):
-        v = d[k]
-        p("  %-38s %d reads (%d whole-file, %d partial), ~%s tokens, ~$%.2f; same file, other range "
-          "(not counted): %d" % (k, v["reads"], v["whole_file"], v["partial"], f"{v['tokens']:,}", v["usd"],
-                                 v["same_file_other_range_not_counted"]))
-    p("  cost model: %s" % d["cost_model"])
-    e = sp["endings"]
-    p("6. Endings [%s]" % e["label"])
-    for k, v in e["by_kind"].items():
-        p("  %-64s %3d spawns, $%.2f, parent saw: %s" % (k, v["spawns"], v["usd"], v["parent_notification_status"]))
-    p("")
-    p("Token-size estimates use %.2f UTF-8 bytes per token (%s)."
-      % (sp["bytes_per_token_used"], sp["bytes_per_token_source"]))
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="subagent_tax.py", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="usage_audit.py", description=__doc__.split("\n")[0])
     ap.add_argument("--projects-dir", default=os.path.expanduser("~/.claude/projects"))
     ap.add_argument("--since", help="report only spawns and parent sessions whose first request is on or "
                                     "after this UTC date (YYYY-MM-DD); earlier spawns still count as "

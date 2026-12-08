@@ -1,4 +1,4 @@
-"""Unit tests for subagent_tax.py using tiny synthetic transcripts (all content made up)."""
+"""Unit tests for usage_audit.py using tiny synthetic transcripts (all content made up)."""
 
 import contextlib
 import io
@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import subagent_tax as T  # noqa: E402
+import usage_audit as T  # noqa: E402
 
 SR = "<system-reminder>\n"
 STARTUP_A = [{"type": "text", "text": SR + "fake claude md " * 40},
@@ -41,7 +41,7 @@ class Run:
         self.qs = qs if qs is not None else "agent:builtin:" + agent_type
         self.prev_id, self.prev_count = None, 0
 
-    def first(self, t_req, t_resp, startup, brief, u, params=None, cache_points=None):
+    def first(self, t_req, t_resp, startup, brief, u, params=None, cache_points=None, ttl=None):
         m0 = {"role": "user", "content": startup + [{"type": "text", "text": brief},
                                                     {"type": "text", "text": SR + "fake trailer"}]}
         h0, h1 = "h0-" + self.name, "h1-" + self.name
@@ -51,17 +51,17 @@ class Run:
             {"type": "api-request-blob", "hash": h1, "message": LATER},
         ]
         return self._request(t_req, t_resp, u, tail=[h0, h1], keep=0, base=None, params=params,
-                             cache_points=cache_points)
+                             cache_points=cache_points, ttl=ttl)
 
-    def turn(self, t_req, t_resp, u, tools=(), model=None, keep=None, base="prev", shape=None):
+    def turn(self, t_req, t_resp, u, tools=(), model=None, keep=None, base="prev", shape=None, ttl=None):
         h = "t%d-%s" % (self.n, self.name)
         self.lines.append({"type": "api-request-blob", "hash": h, "message": {"role": "user", "content": "x"}})
         return self._request(t_req, t_resp, u, tail=[h], keep=self.prev_count if keep is None else keep,
                              base=self.prev_id if base == "prev" else base, tools=tools, model=model,
-                             shape=shape)
+                             shape=shape, ttl=ttl)
 
     def _request(self, t_req, t_resp, u, tail, keep, base, params=None, tools=(), model=None, shape=None,
-                 cache_points=None):
+                 cache_points=None, ttl=None):
         self.n += 1
         rid = "req%d-%s" % (self.n, self.name)
         model = model or self.model
@@ -69,7 +69,8 @@ class Run:
         rec = {"type": "api-request", "id": rid, "timestamp": ts(t_req), "version": "9.9.9",
                "querySource": self.qs, "shapeHash": shape or ("shape-" + self.model),
                "params": dict({"model": model}, **(params or {})), "keep": keep, "tail": tail,
-               "cacheControl": [{"path": p, "value": {"type": "ephemeral"}} for p in cps]}
+               "cacheControl": [{"path": p, "value": dict({"type": "ephemeral"}, **({"ttl": ttl} if ttl else {}))}
+                                for p in cps]}
         if base:
             rec["base"] = base
         self.lines.append(rec)
@@ -477,7 +478,7 @@ def run_main(*args):
 class ShareBlockTest(unittest.TestCase):
     def check_form(self, block):
         lines = block.splitlines()
-        self.assertTrue(6 <= len(lines) <= 9, block)
+        self.assertTrue(9 <= len(lines) <= 14, block)
         self.assertIn(T.REPO_URL, block)
         self.assertIn("API list prices", block)
         for line in lines:
@@ -489,15 +490,17 @@ class ShareBlockTest(unittest.TestCase):
         block = r["share_block"]
         self.check_form(block)
         b, sp = r["spend"]["bill"], r["spend"]
-        self.assertIn("Subagent spawns: 5, 2026-11-01 to 2026-11-01", block)
-        self.assertIn("Subagent spend: $%.2f (priced models only), %s%% of all spend" % (
-            b["subagents"]["usd_total"], b["subagent_share_of_usd_pct"]), block)
+        sm = r["summary"]
+        self.assertIn("Recorded usage: $%.2f over 1 parent session and 5 subagent spawns, 2026-11-01 to "
+                      "2026-11-01 (priced models only)" % sm["total"]["usd"], block)
+        self.assertIn("Split: parent sessions %s%%, subagents %s%%" % (
+            sm["split"]["parent_sessions"]["pct"], sm["split"]["subagents"]["pct"]), block)
+        self.assertAlmostEqual(sm["split"]["subagents"]["pct"], b["subagent_share_of_usd_pct"], places=1)
         lr = sp["context_growth"]["spawns_over_50_turns"]
-        self.assertIn("more than 50 turns: 0 of 5, %s%% of subagent dollars" % lr["share_of_subagent_usd_pct"], block)
+        self.assertIn("subagent spawns over 50 turns: %s%% of subagent spend" % lr["share_of_subagent_usd_pct"], block)
         v = sp["mid_run_misses"]["subagents"]["options"]["resume_within_5_min"]
-        self.assertIn("cache expired: 1, $%.2f extra, %s%% of subagent dollars"
-                      % (v["usd_avoidable"], v["share_of_subagent_usd_pct"]), block)
-        self.assertIn("Median start-up context per spawn: %s bytes"
+        self.assertIn("cache expired: 1, $%.2f avoidable by resuming sooner" % v["usd_avoidable"], block)
+        self.assertIn("Median subagent start-up context: %s bytes"
                       % f"{r['first_message_layout']['startup_bytes']['median']:,}", block)
         # The same block in all three outputs.
         _, text = run_main("--projects-dir", fx.root)
@@ -515,19 +518,18 @@ class ShareBlockTest(unittest.TestCase):
         cons = r["avoidable_startup_writes"]["conservative"]
         self.assertIn("cache breakpoint (anthropics/claude-code#112089): $%.2f over 1 spawns" % cons["usd"],
                       r["share_block"])
-        self.assertNotIn("n/a", r["share_block"])
+        self.assertIn("Longest tenth of parent sessions: n/a (no priced parent sessions)", r["share_block"])
+        self.assertEqual(r["share_block"].count("n/a"), 1)
 
     def test_no_spawns_is_na_not_zero(self):
         fx = Fixture(self)
         fx.parent("projA", "sess1", Run("main", qs="repl_main_thread").first(0, 3, STARTUP_A, "b", usage(0, 9)))
         block = fx.report()["share_block"]
         self.check_form(block)
-        self.assertIn("Subagent spawns: none found", block)
-        self.assertIn("Subagent spend: n/a (no spawns)", block)
-        self.assertIn("more than 50 turns: n/a", block)
-        self.assertIn("cache expired: n/a", block)
-        self.assertIn("#112089): n/a (no request bodies recorded)", block)
-        self.assertIn("start-up context per spawn: n/a", block)
+        self.assertIn("Recorded usage: n/a (recorded spend rounds to zero)", block)
+        self.assertIn("Subagents resumed after their 5-min cache expired: n/a (no spawns)", block)
+        self.assertIn("#112089): n/a (no spawns)", block)
+        self.assertIn("Median subagent start-up context: n/a (no spawns)", block)
         self.assertNotIn("$0", block)
 
     def test_no_request_bodies(self):
@@ -536,9 +538,9 @@ class ShareBlockTest(unittest.TestCase):
             fx.sub("projA", "sess1", usage_only(Run(name).first(t, t + 3, STARTUP_A, "b", usage(0, 30000))))
         block = fx.report()["share_block"]
         self.check_form(block)
-        self.assertIn("Subagent spend: $", block)
+        self.assertIn("Recorded usage: $", block)
         self.assertIn("#112089): n/a (no request bodies recorded)", block)
-        self.assertIn("start-up context per spawn: n/a (no request bodies recorded)", block)
+        self.assertIn("Median subagent start-up context: n/a (no request bodies recorded)", block)
 
     def test_unpriced_models(self):
         fx = Fixture(self)
@@ -548,9 +550,10 @@ class ShareBlockTest(unittest.TestCase):
         self.assertEqual(r["spend"]["bill"]["subagents"]["usd_total"], 0)
         block = r["share_block"]
         self.check_form(block)
-        self.assertIn("Subagent spend: n/a (subagent models not in the price table)", block)
-        self.assertIn("more than 50 turns: n/a", block)
-        self.assertIn("cache expired: n/a", block)
+        self.assertIn("Recorded usage: n/a (models not in the price table)", block)
+        self.assertIn("Subagents resumed after their 5-min cache expired: n/a (subagent models not in the price "
+                      "table)", block)
+        self.assertIn("mid-session): n/a (models not in the price table)", block)
         self.assertIn("#112089): n/a (models not in the price table)", block)
         self.assertNotIn("$0", block)
 
@@ -566,6 +569,153 @@ class ShareBlockTest(unittest.TestCase):
         fx = Fixture(self)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             T.main(["--projects-dir", fx.root, "--share", "--json"])
+
+
+# --------------------------------------------------------------------------- whole-machine view
+
+MCP_SECRET = "mcp__acme_secret_server__lookup_customer"
+CUSTOM_SECRET = "AcmeSecretInternalTool"
+ATTACH_SECRET = "acme secret attachment body"
+PROMPT_SECRET = "acme secret prompt text"
+
+
+def main_run(name="main", qs="repl_main_thread"):
+    return Run(name, qs=qs)
+
+
+class WholeMachineTest(unittest.TestCase):
+    def build(self):
+        fx = Fixture(self)
+        # Session 1: grows, then the user returns 3 h later (1-hour TTL expired).
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000, w1h=20000), ttl="1h")
+        m.turn(10, 12, usage(20000, 30000, w1h=30000), ttl="1h")
+        m.turn(3 * 3600, 3 * 3600 + 2, usage(0, 50100, w1h=50100), ttl="1h")
+        fx.parent("projA", "sess1", m)
+        # Session 2: a 5-min write then, 6 s later, a 1-hour request that misses (TTL switch);
+        # then a tools/system change and a model switch while the cache is warm.
+        t = main_run("t").first(0, 2, STARTUP_A, "b", usage(0, 40000, w1h=40000), ttl="1h")
+        t.turn(100, 102, usage(0, 40100), ttl=None)                    # TTL switch 1 h -> 5 min
+        t.turn(108, 110, usage(0, 40200, w1h=40200), ttl="1h")         # TTL switch 5 min -> 1 h
+        t.turn(120, 122, usage(0, 40300, w1h=40300), ttl="1h", shape="shape-other")      # tools changed
+        t.turn(130, 132, usage(0, 40400, w1h=40400), ttl="1h", shape="shape-other",
+               model="claude-sonnet-5-5")                                               # model changed
+        fx.parent("projA", "sess2", t)
+        fx.sub("projA", "sess1", simple("s1", 20))
+        return fx, fx.report()
+
+    def test_items_add_up_and_are_labelled(self):
+        _, r = self.build()
+        s = r["summary"]
+        self.assertAlmostEqual(sum(d["usd"] for d in s["items"]), s["total"]["usd"], delta=0.05)
+        self.assertEqual([d["rank"] for d in s["items"]], list(range(1, len(s["items"]) + 1)))
+        self.assertEqual(sorted(d["usd"] for d in s["items"])[::-1], [d["usd"] for d in s["items"]])
+        for d in s["items"]:
+            self.assertIn(d["kind"], ("ordinary work", "avoidable"))
+            self.assertTrue(d["measure"].startswith(("measured", "estimated")))
+            if d["kind"] == "avoidable":
+                self.assertTrue(d["avoided_by"] and d["assumption"])
+        keys = {d["key"] for d in s["items"]}
+        self.assertTrue({"reads", "output", "writes", "returned_after_expiry", "ttl_switch", "tools_changed",
+                         "model_changed"} <= keys, keys)
+        self.assertEqual(s["total"]["parent_sessions"], 2)
+        self.assertEqual(s["total"]["subagent_spawns"], 1)
+
+    def test_returned_after_expiry_fresh_session_comparison(self):
+        _, r = self.build()
+        d = next(x for x in r["summary"]["items"] if x["key"] == "returned_after_expiry")
+        self.assertEqual(d["count"], 1)
+        self.assertEqual(d["tokens"], 50003)
+        # Continuing re-wrote 50,003 tokens at the 1h price ($8/MTok); a fresh session would have
+        # started at this session's first prompt (20,003), so at most 30,000 tokens were avoidable.
+        self.assertAlmostEqual(d["usd"], 0.40, places=2)
+        self.assertAlmostEqual(d["avoidable_usd"], 0.24, places=2)
+        self.assertAlmostEqual(d["usd_if_cache_had_been_warm"], 0.39, places=2)
+        g = r["parents"]["returns_after_cache_expired_by_gap"]
+        self.assertEqual(g["by_gap"]["2-8 h"]["misses"], 1)
+
+    def test_ttl_switch_cause(self):
+        _, r = self.build()
+        causes = r["spend"]["mid_run_misses"]["parents"]["by_cause"]
+        self.assertEqual(causes[T.TTL_SWITCH]["count"], 2)
+        self.assertEqual(causes["tools/system changed"]["count"], 1)
+        self.assertEqual(causes["model changed"]["count"], 1)
+        self.assertNotIn("unexplained", causes)
+
+    def test_parent_depth(self):
+        _, r = self.build()
+        pa = r["parents"]
+        self.assertEqual(pa["sessions"], 2)
+        self.assertEqual(sum(v["sessions"] for v in pa["cost_by_turn_count"].values()), 2)
+        self.assertEqual(pa["longest_tenth_of_sessions"]["sessions"], 1)
+        self.assertIn("1", pa["cache_read_per_turn_by_turn_index"])
+        self.assertGreater(pa["one_hour_cache_ttl"]["usd_1h_write_premium_paid"], 0)
+
+    def test_text_output_leads_with_the_summary(self):
+        fx, _ = self.build()
+        _, text = run_main("--projects-dir", fx.root)
+        self.assertTrue(text.startswith("What is eating your Claude Code usage"))
+        self.assertLess(text.index("Ranked by size"), text.index("A. Parent sessions"))
+        self.assertLess(text.index("C. Subagents"), text.index("D. Subagent start-up context"))
+        self.assertIn("Usage allowance", text)
+
+
+class ContextFillTest(unittest.TestCase):
+    def build(self):
+        fx = Fixture(self)
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000, out=100))
+        m.turn(10, 12, usage(20000, 1000, out=200),
+               tools=[("Read", {"file_path": SECRET_PATH}), (MCP_SECRET, {"q": "x"}), (CUSTOM_SECRET, {})])
+        m.lines.append({"type": "attachment", "uuid": "a1", "timestamp": ts(15),
+                        "attachment": {"type": "acme-secret-kind"},
+                        "rendered": [{"type": "text", "text": ATTACH_SECRET * 20}]})
+        m.lines.append({"type": "user", "uuid": "u1", "timestamp": ts(16),
+                        "message": {"role": "user", "content": PROMPT_SECRET * 10}})
+        m.turn(20, 22, usage(21000, 1500, out=10))
+        fx.parent("projA", "sess1", m)
+        return fx, fx.report()
+
+    def test_sources_and_names(self):
+        _, r = self.build()
+        cf = r["context_fill"]
+        names = [x["source"] for x in cf["sources"]]
+        self.assertIn(T.FILL_START, names)
+        self.assertIn(T.FILL_OUTPUT, names)
+        self.assertIn("tool results: Read", names)
+        self.assertIn("tool results: mcp-tool-1", names)
+        self.assertIn("tool results: other-tool-1", names)
+        self.assertIn("attachments", names)
+        self.assertIn("your prompts", names)
+        self.assertAlmostEqual(sum(x["share_of_input_pct"] for x in cf["sources"]), 100, delta=0.5)
+        # Every request's prompt is split, so the covered tokens equal the sum of prompts.
+        self.assertEqual(cf["prompt_tokens_covered"], 20003 + 21003 + 22503)
+        self.assertIsNotNone(cf["check_attributed_over_measured_growth"])
+
+    def test_compaction_restarts_the_split(self):
+        fx = Fixture(self)
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000))
+        m.turn(10, 12, usage(20000, 5000))
+        m.lines.append({"type": "system", "subtype": "compact_boundary", "timestamp": ts(15)})
+        m.turn(20, 22, usage(0, 6000), keep=0, base=None)
+        fx.parent("projA", "sess1", m)
+        names = [x["source"] for x in fx.report()["context_fill"]["sources"]]
+        self.assertIn(T.FILL_AFTER, names)
+
+    def test_privacy_of_new_sections(self):
+        fx, _ = self.build()
+        for extra in ([], ["--json"], ["--share"]):
+            _, out = run_main("--projects-dir", fx.root, *extra)
+            for secret in (MCP_SECRET, "acme_secret_server", CUSTOM_SECRET, ATTACH_SECRET, PROMPT_SECRET,
+                           "acme-secret-kind", "fake file body", SECRET_PATH, "projA", "sess1", fx.root):
+                self.assertNotIn(secret, out, (secret, extra))
+
+
+class OneHourSubagentWriteTest(unittest.TestCase):
+    def test_finishing_request_option_does_not_count_1h_writes_twice(self):
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", Run("f1").first(0, 2, STARTUP_A, "b", usage(0, 30000, w1h=30000), ttl="1h"))
+        o = fx.report()["spend"]["mid_run_misses"]["subagents"]["options"]["one_hour_ttl_on_finishing_request_only"]
+        # The prompt was already written at the 1h price: the option adds (almost) nothing.
+        self.assertLess(o["usd_extra"], 0.01)
 
 
 if __name__ == "__main__":
