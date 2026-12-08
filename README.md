@@ -6,9 +6,25 @@ Where does your Claude Code subagent spend go?
 
 `subagent_tax.py` reads your local Claude Code transcripts and reports what subagents cost, in tokens and in list-price dollars, and how much of that cost a change of habit or a harness change could avoid. It is one Python file, standard library only. It only reads files; nothing leaves your machine.
 
+## Run it
+
+One line, no clone (needs `curl` and Python 3.8 or later):
+
 ```
-python3 subagent_tax.py
+curl -fsSL https://raw.githubusercontent.com/lizliu27/subagent-tax/main/subagent_tax.py | python3 - --share
 ```
+
+If you do not want to pipe code from the internet into an interpreter, download the file, read it, then run it:
+
+```
+curl -fsSLO https://raw.githubusercontent.com/lizliu27/subagent-tax/main/subagent_tax.py
+less subagent_tax.py
+python3 subagent_tax.py --share
+```
+
+The script only reads files. It has no network code; only `curl` above uses the network, to fetch the script. You can check this yourself: `grep -nE '^(import|from) ' subagent_tax.py` lists every module it imports, all from the standard library (`argparse`, `glob`, `hashlib`, `json`, `os`, `re`, `statistics`, `sys`, `collections`, `datetime`), and none of them is a network module.
+
+`--share` prints only the short summary to post (see [Share your results](#share-your-results)). Leave it out for the full report. From a clone, run `python3 subagent_tax.py`.
 
 By default it reads `~/.claude/projects`. Options:
 
@@ -17,7 +33,8 @@ By default it reads `~/.claude/projects`. Options:
 --since YYYY-MM-DD    report only spawns and parent sessions whose first request is on
                       or after this UTC date (earlier spawns still count as predecessors
                       and first readers)
---json                print JSON instead of text
+--json                print JSON instead of text (the share summary is in "share_block")
+--share               print only the share summary: a few lines that are safe to paste
 ```
 
 Tests: `python3 -m unittest discover -s tests` (synthetic transcripts only).
@@ -30,26 +47,37 @@ The first version of this tool repeated that measurement. The second version ask
 
 ## Sample output
 
-An excerpt from a run at 2026-12-07 13:58 UTC (the full output has seven sections):
+An excerpt from a run at 2026-12-08 13:37 UTC (the full output has seven sections and ends with the share summary):
 
 ```
-subagent-tax  (run at 2026-12-07 13:58 UTC; all dates UTC)
+subagent-tax  (run at 2026-12-08 13:37 UTC; all dates UTC)
 ========================================================================
-Subagent spawns: 136 (2026-10-17 to 2026-12-07)
+Subagent spawns: 150 (2026-10-17 to 2026-12-08)
 ...
 B. Where the subagent spend goes
 ------------------------------------------------------------------------
 1. Bill [spend recorded in local transcripts, measured (tokens x list price)]
-  subagents $332.56, 615,001,669 tokens
-     by type: input $0.04 (9,310 tok), write_5m $118.48 (23,617,151 tok), write_1h $0.00 (0 tok), read $114.19 (586,332,940 tok), output $99.85 (5,042,268 tok)
+  subagents $388.36, 662,024,528 tokens
+     by type: input $0.04 (10,050 tok), write_5m $141.34 (26,145,513 tok), write_1h $0.00 (0 tok), read $122.95 (630,151,188 tok), output $124.03 (5,717,777 tok)
   ...
-  subagent share of spend recorded in local transcripts: 38.2% of dollars, 40.6% of tokens
+  subagent share of spend recorded in local transcripts: 41.2% of dollars, 42.1% of tokens
 ...
-  option resume within 5 min [estimated; user habit]: 18 resumes, 3,126,162 tokens, $15.76 (4.7% of subagent $)
-  option 1h TTL on all subagent writes [estimated; harness change]: saves $15.09, 1h premium on remaining writes $61.67, net $-46.58
+  option resume within 5 min [estimated; user habit]: 18 resumes, 3,126,162 tokens, $15.76 (4.1% of subagent $)
+  option 1h TTL on all subagent writes [estimated; harness change]: saves $15.09, 1h premium on remaining writes $75.39, net $-60.30
+...
+Summary to share (safe to paste: numbers, UTC dates and the repo link only)
+========================================================================
+subagent-tax results (https://github.com/lizliu27/subagent-tax)
+- Run 2026-12-08 13:37 UTC. Dollars are API list prices, not what a subscription costs.
+- Subagent spawns: 150, 2026-10-17 to 2026-12-08
+- Subagent spend: $388.36, 41.2% of all spend recorded in local transcripts
+- Spawns with more than 50 turns: 32 of 150, 47.8% of subagent dollars
+- Subagents resumed after their 5-min cache expired: 18, $15.76 extra, 4.1% of subagent dollars
+- Start-up context re-write avoidable with a cache breakpoint (anthropics/claude-code#112089): $0.37 over 12 spawns
+- Median start-up context per spawn: 12,901 bytes (about 5,155 tokens)
 ```
 
-The findings below come from an earlier run (13:51 UTC the same day) recorded in [RESULTS-local.md](RESULTS-local.md). The numbers differ slightly because transcripts keep growing while sessions run.
+The findings below come from an earlier run (2026-12-07 13:51 UTC) recorded in [RESULTS-local.md](RESULTS-local.md). The numbers differ slightly because transcripts keep growing while sessions run.
 
 ## Findings on one machine
 
@@ -95,7 +123,7 @@ What the code does (checked against `subagent_tax.py`):
 - File paths are compared only as SHA-256 hashes in memory (to find duplicate reads); the hashes are not printed.
 - If the projects directory is missing, the error message does not repeat the path.
 
-The text and the `--json` output follow the same rules. Read the output before you share it all the same.
+The text, `--json` and `--share` outputs follow the same rules. Read the output before you share it all the same.
 
 ## Limits
 
@@ -109,9 +137,11 @@ The text and the `--json` output follow the same rules. Read the output before y
 
 ## Share your results
 
-The answer depends on how large your start-up context is and how you spawn subagents (in parallel or one after another, how often you resume them). One machine proves little. If you run the tool, please share the numbers in a comment on [issue #112089](https://github.com/anthropics/claude-code/issues/112089) or in an issue on this repository.
+The answer depends on how large your start-up context is and how you spawn subagents (in parallel or one after another, how often you resume them). One machine proves little. If you run the tool, please post your numbers in a comment on [issue #112089](https://github.com/anthropics/claude-code/issues/112089) or in an issue on this repository.
 
-Share numbers only: the run time, the spawn count and date range, and the figures from the sections you want to discuss. Do not paste transcript text, paths or project names. The tool does not print them, but check what you paste.
+The easiest way is `--share` (or the one-line command under [Run it](#run-it)). It prints a few lines with the figures to compare across machines: spawn count and dates, subagent dollars and their share of all spend, the share in spawns with more than 50 turns, resumes after the cache expired, the start-up re-write the issue is about, and the median start-up context size. The same block ends the normal text output. It holds only numbers, UTC dates and the repo link. Where a figure cannot be computed on your machine (no request bodies recorded, models not in the price table, no spawns), it says "n/a" and why, instead of a zero.
+
+If you post more than the block, share numbers only. Do not paste transcript text, paths or project names. The tool does not print them, but check what you paste.
 
 ## License
 

@@ -6,15 +6,47 @@
 
 `subagent_tax.py` 读你电脑上的 Claude Code 对话记录，算出子代理花了多少 token、按官方标价折合多少美元，以及其中有多少是换个习惯或改一下 Claude Code 本身就能省下的。只有一个 Python 文件，只用标准库。它只读文件，不联网，数据不出你的电脑。
 
+## 怎么跑
+
+一行命令，不用克隆仓库（需要 `curl` 和 Python 3.8 或更高版本）：
+
 ```
-python3 subagent_tax.py
+curl -fsSL https://raw.githubusercontent.com/lizliu27/subagent-tax/main/subagent_tax.py | python3 - --share
 ```
+
+不想把网上的代码直接交给解释器跑，就先下载、读一遍，再运行：
+
+```
+curl -fsSLO https://raw.githubusercontent.com/lizliu27/subagent-tax/main/subagent_tax.py
+less subagent_tax.py
+python3 subagent_tax.py --share
+```
+
+这个脚本只读文件，没有任何联网代码；上面只有 `curl` 用到网络，用来下载脚本本身。你可以自己核对：`grep -nE '^(import|from) ' subagent_tax.py` 会列出它导入的全部模块，都是标准库（`argparse`、`glob`、`hashlib`、`json`、`os`、`re`、`statistics`、`sys`、`collections`、`datetime`），没有一个是联网用的。
+
+`--share` 只输出一小段可以直接贴出去的摘要（见下面「欢迎分享你的结果」）。去掉它就是完整报告。克隆了仓库的话，直接 `python3 subagent_tax.py`。
 
 默认读 `~/.claude/projects`。可选参数：
 
 - `--projects-dir 目录`：换一个目录读
 - `--since YYYY-MM-DD`：只统计这一天（UTC）及以后开始的子代理和主会话
-- `--json`：输出 JSON
+- `--json`：输出 JSON（分享摘要在 `share_block` 字段里）
+- `--share`：只输出分享摘要，几行字，可以放心贴出去
+
+`--share` 的输出示例（这台机器，2026-12-08 13:37 UTC；摘要本身是英文，方便和别人的结果对比）：
+
+```
+subagent-tax results (https://github.com/lizliu27/subagent-tax)
+- Run 2026-12-08 13:37 UTC. Dollars are API list prices, not what a subscription costs.
+- Subagent spawns: 150, 2026-10-17 to 2026-12-08
+- Subagent spend: $388.36, 41.2% of all spend recorded in local transcripts
+- Spawns with more than 50 turns: 32 of 150, 47.8% of subagent dollars
+- Subagents resumed after their 5-min cache expired: 18, $15.76 extra, 4.1% of subagent dollars
+- Start-up context re-write avoidable with a cache breakpoint (anthropics/claude-code#112089): $0.37 over 12 spawns
+- Median start-up context per spawn: 12,901 bytes (about 5,155 tokens)
+```
+
+这次运行比下面「在一台机器上的结果」晚一天，记录又多了一些，所以数字略有不同；下面的结果仍以 [RESULTS-local.md](RESULTS-local.md) 为准。
 
 ## 来由
 
@@ -46,7 +78,7 @@ Claude Code 的 [issue #112089](https://github.com/anthropics/claude-code/issues
 
 - 只读文件，不写文件，没有任何联网代码。
 - 输出里只有：次数、token 数、美元、UTC 日期、内置子代理类型名（如 `general-purpose`）、Claude 模型名、Claude Code 版本号，以及记录类型、缓存断点位置这类结构标签。
-- 对话内容、文件路径、项目名一律不输出。项目显示成 `project-1`、`project-2`；自定义子代理类型显示成 `custom-1`；认不出的模型名显示成 `other-model`。
+- 对话内容、文件路径、项目名一律不输出（文本、`--json`、`--share` 三种输出都一样）。项目显示成 `project-1`、`project-2`；自定义子代理类型显示成 `custom-1`；认不出的模型名显示成 `other-model`。
 - 文件路径只在内存里以 SHA-256 哈希比较（用来找重复读文件），哈希也不输出。
 
 ## 局限
@@ -61,7 +93,11 @@ Claude Code 的 [issue #112089](https://github.com/anthropics/claude-code/issues
 
 ## 欢迎分享你的结果
 
-结果取决于你的开场内容有多大、你怎么派子代理。一台机器说明不了什么。跑完以后，欢迎把数字贴到 [issue #112089](https://github.com/anthropics/claude-code/issues/112089) 或本仓库的 issue 里。只贴数字：运行时间、子代理个数和日期范围、你想讨论的那几段数字。不要贴对话内容、路径或项目名。
+结果取决于你的开场内容有多大、你怎么派子代理。一台机器说明不了什么。跑完以后，欢迎把数字贴到 [issue #112089](https://github.com/anthropics/claude-code/issues/112089) 或本仓库的 issue 里。
+
+最省事的是用 `--share`（或上面「怎么跑」里的那一行命令）。它只输出几行：子代理个数和日期范围、子代理花了多少钱及占总花费的比例、超过 50 轮的子代理占多少、缓存过期后又被叫回来的次数和多花的钱、issue 说的开场内容重写能省多少，以及开场内容的中位大小。普通文本输出的最后也有同一段。里面只有数字、UTC 日期和仓库链接。你的机器上算不出来的数字（没有逐次请求记录、模型不在价格表里、没有子代理），会写 "n/a" 并说明原因，不会写成 0。
+
+如果还想多贴别的，只贴数字。不要贴对话内容、路径或项目名。工具不会输出这些，但贴之前还是看一眼。
 
 ## 许可
 
