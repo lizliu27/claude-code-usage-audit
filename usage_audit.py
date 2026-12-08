@@ -109,7 +109,9 @@ TURN_INDEX_BUCKETS = ((1, 1), (2, 5), (6, 10), (11, 25), (26, 50), (51, 100), (1
 # Parent sessions run much longer than subagents, so their buckets reach further.
 PARENT_TURN_BUCKETS = ((1, 10), (11, 50), (51, 100), (101, 250), (251, 500), (501, 10 ** 9))
 PARENT_INDEX_BUCKETS = ((1, 1), (2, 10), (11, 50), (51, 100), (101, 250), (251, 500), (501, 10 ** 9))
-GAP_HOUR_BUCKETS = ((1, 2), (2, 8), (8, 24), (24, 72), (72, None))   # [lo, hi) hours
+# [lo, hi) hours, label. The first buckets matter where the main-conversation TTL is 5 minutes.
+GAP_HOUR_BUCKETS = ((0, 0.25, "under 15 min"), (0.25, 1, "15-60 min"), (1, 2, "1-2 h"), (2, 8, "2-8 h"),
+                    (8, 24, "8-24 h"), (24, 72, "24-72 h"), (72, None, "72 h or more"))
 MISS_MIN_PREV_TOKENS = 2000   # ignore tiny prompts
 MISS_READ_FRACTION = 0.5      # read < half of the previous prompt = the prefix was not reused
 TASK_ID_RE = re.compile(r"<task-id>(\w+)</task-id>")
@@ -960,18 +962,25 @@ def analyse(all_spawns, stats, record_types):
 
 RESUME_GT = "resumed after finishing (hand-back or final reply), gap > TTL"
 RESUME_LE = "resumed after finishing (hand-back or final reply), within TTL"
-TTL_SWITCH = "cache TTL changed between requests (5 min / 1 h)"
+TTL_SWITCH = "cache TTL changed from 5 min to 1 h between requests"
+TTL_UNKNOWN = "cause unknown (TTL not recorded)"
 MISS_ORDER_NOTE = ("each miss gets the first matching cause in this order: compaction, model changed, "
-                   "tools/system changed, resumed after finishing, earlier messages changed, gap > TTL, "
-                   "cache TTL changed, unexplained. Causes can overlap, so 'gap > TTL' is a lower bound; see "
+                   "tools/system changed, cause unknown (no request record, so the TTL is not known), "
+                   "resumed after finishing, earlier messages changed, gap > TTL, cache TTL changed from "
+                   "5 min to 1 h, unexplained. Causes can overlap, so 'gap > TTL' is a lower bound; see "
                    "'also_gap_over_ttl' per cause.")
+MIXING_TTL_RULE = ("per https://platform.claude.com/docs/en/build-with-claude/prompt-caching ('Mixing different "
+                   "TTLs'), a hit on a 5-minute entry does not count if a 1-hour cache_control block after it "
+                   "is a miss")
 
 
 def classify_miss(prev, cur, run, is_subagent):
     """Why did this turn not reuse the previous turn's cached prefix?
-    Returns (cause, gap_over_ttl). Causes are tried in MISS_ORDER_NOTE order."""
+    Returns (cause, gap_over_ttl). Causes are tried in MISS_ORDER_NOTE order. The TTL is
+    known only from a request record; without one, gap_over_ttl is None and no
+    TTL-dependent cause is assigned."""
     gap = cur["ts"] - prev["ts"]
-    over = gap > (prev["ttl"] or 300)
+    over = gap > prev["ttl"] if prev["has_request"] else None
     if any(prev["ts"] <= c <= cur["ts"] for c in run["compact_ts"]):
         return "compaction", over
     if prev["model"] != cur["model"]:
@@ -979,17 +988,18 @@ def classify_miss(prev, cur, run, is_subagent):
     ps, cs = (prev["req"] or {}).get("shape"), (cur["req"] or {}).get("shape")
     if ps and cs and ps != cs:
         return "tools/system changed", over
+    if not (prev["has_request"] and cur["has_request"]):
+        return TTL_UNKNOWN, over
     if is_subagent and prev["key"] in run["finished_keys"]:
         return (RESUME_GT if over else RESUME_LE), over
-    if cur["has_request"] and prev["has_request"]:
-        appended = cur["req"]["base"] == prev["key"] and cur["req"]["keep"] == run["nmsgs"].get(prev["key"])
-        if not appended and not over:
-            return "earlier messages changed", over
+    appended = cur["req"]["base"] == prev["key"] and cur["req"]["keep"] == run["nmsgs"].get(prev["key"])
+    if not appended and not over:
+        return "earlier messages changed", over
     if over:
         return "gap > TTL", over
-    if prev["ttl"] != cur["ttl"]:
-        # A 5-minute entry and a 1-hour request (or the reverse) seconds apart: the second
-        # request did not read what the first had just written.
+    if prev["ttl"] == 300 and cur["ttl"] == 3600:
+        # The 1-hour breakpoints of this request missed, so the 5-minute entry the previous
+        # request had just written does not count (MIXING_TTL_RULE).
         return TTL_SWITCH, over
     return "unexplained", over
 
@@ -1120,6 +1130,7 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
         rows = []
         for run in runs:
             first_prompt = run[turn_key][0]["prompt"] if run[turn_key] else 0
+            by_cur = {}
             for prev, cur in _chain_pairs(run[turn_key]):
                 if not _is_miss(prev, cur):
                     continue
@@ -1135,10 +1146,19 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
                     spend = min(rew * wprice * mult / 1e6,
                                 cur["cost"]["input"] + cur["cost"]["write_5m"] + cur["cost"]["write_1h"])
                 cls, over = classify_miss(prev, cur, run, is_subagent)
-                rows.append({"cls": cls, "over": over, "gap": cur["ts"] - prev["ts"], "tokens": rew, "usd": extra,
-                             "who": "subagent" if is_subagent else "parent", "spend": spend, "wprice": wprice,
-                             "prev_prompt": prev["prompt"], "first_prompt": first_prompt,
-                             "source": source_of(cur)})
+                comp = [c for c in run["compact_ts"] if prev["ts"] <= c <= cur["ts"]]
+                before = by_cur.get(id(prev))     # the miss on the request just before this one, if any
+                ver = cur.get("version")
+                row = {"cls": cls, "over": over, "gap": cur["ts"] - prev["ts"], "tokens": rew, "usd": extra,
+                       "who": "subagent" if is_subagent else "parent", "spend": spend, "wprice": wprice,
+                       "prev_prompt": prev["prompt"], "first_prompt": first_prompt, "read": cur["read"],
+                       "source": source_of(cur),
+                       "compact_after_s": (comp[0] - prev["ts"]) if comp else None,
+                       "after_expired_or_compaction": bool(before and (before["over"] or
+                                                                       before["cls"] == "compaction")),
+                       "version": ver if isinstance(ver, str) and SAFE_VERSION_RE.match(ver) else "other"}
+                by_cur[id(cur)] = row
+                rows.append(row)
         miss_rows.extend(rows)
         by = defaultdict(list)
         for r in rows:
@@ -1340,7 +1360,11 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
     for run in parent_runs.values():
         status.update(run["notif_status"])
     ends = defaultdict(list)
+    no_usage = 0
     for meta, run in sub_runs:
+        if not run["turns"]:
+            no_usage += 1  # not a spawn in the counts above (no recorded request)
+            continue
         last = run["last"]
         recent = bool(run["turns"]) and run["turns"][-1]["ts"] is not None and now - run["turns"][-1]["ts"] < 900
         if recent and run["end_key"] not in run["finished_keys"]:
@@ -1353,8 +1377,6 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
             kind = "final text (no hand-back tool)"
         elif run["api_error"]:
             kind = "no report: API error"
-        elif not run["turns"]:
-            kind = "no report: no requests"
         else:
             kind = "no report: stopped mid-task"
         ends[kind].append((meta, run))
@@ -1366,6 +1388,7 @@ def analyse_spend(sub_runs_all, parent_runs, bytes_per_token, now=None):
                         "parent_notification_status": dict(Counter(status.get(m["agent_id"], "none seen")
                                                                    for m, _ in v))}
                     for k, v in sorted(ends.items())},
+        "subagent_files_without_usage_not_listed": no_usage,
     }
     return out
 
@@ -1377,10 +1400,10 @@ def _pct(a, b):
 
 
 def _gap_bucket(hours):
-    for lo, hi in GAP_HOUR_BUCKETS:
+    for lo, hi, label in GAP_HOUR_BUCKETS:
         if hours >= lo and (hi is None or hours < hi):
-            return ("%d h or more" % lo) if hi is None else ("%d-%d h" % (lo, hi))
-    return "other"
+            return label
+    return GAP_HOUR_BUCKETS[0][2]
 
 
 def analyse_parents(parent_runs, miss_rows):
@@ -1420,7 +1443,12 @@ def analyse_parents(parent_runs, miss_rows):
     gaps = defaultdict(list)
     for r in over:
         gaps[_gap_bucket(r["gap"] / 3600.0)].append(r)
-    gap_order = [_gap_bucket(lo) for lo, _ in GAP_HOUR_BUCKETS]
+    gap_order = [label for _, _, label in GAP_HOUR_BUCKETS]
+    comp = [r for r in over if r["cls"] == "compaction"]
+    ttl_counts = Counter("not recorded" if not x["has_request"] else ("1 h" if x["ttl"] == 3600 else "5 min")
+                         for run in runs for x in run["turns"])
+    has_1h = any(x["write_1h"] for run in runs for x in run["turns"])
+    na_1h = "n/a (no 1-hour cache writes recorded in parent sessions)"
     return {
         "label": "spend, not waste (tokens and dollars measured; split of reads estimated)",
         "sessions": len(sessions),
@@ -1445,17 +1473,29 @@ def analyse_parents(parent_runs, miss_rows):
             "count": len(over),
             "by_gap": {g: {"misses": len(gaps[g]), "tokens_rewritten": sum(r["tokens"] for r in gaps[g]),
                            "usd_spent": _money(sum(r["spend"] or 0 for r in gaps[g]))}
-                       for g in gap_order if gaps.get(g)},
+                       for g in gap_order},
             "gap_hours": dist([r["gap"] / 3600.0 for r in over], 1),
-            "context_tokens_at_return": dist([r["prev_prompt"] for r in over]),
+            "context_tokens_before_return": dist([r["prev_prompt"] for r in over]),
+            "tokens_rewritten_at_return": dist([r["tokens"] for r in over]),
+            "tokens_read_from_cache_at_return": dist([r["read"] for r in over]),
+            "of_which_compaction_in_the_gap": {
+                "count": len(comp), "usd_spent": _money(sum(r["spend"] or 0 for r in comp)),
+                "tokens_rewritten": dist([r["tokens"] for r in comp]),
+                "compaction_minutes_after_previous_request": dist(
+                    [r["compact_after_s"] / 60.0 for r in comp if r["compact_after_s"] is not None], 1),
+                "note": ("Claude Code compacted the session during the gap (it can compact an idle session on "
+                         "the 1-hour TTL, per https://code.claude.com/docs/en/prompt-caching); the return then "
+                         "wrote only the compacted context. The compaction summary requests themselves are not "
+                         "recorded and not counted")},
         },
+        "cache_ttl_on_parent_requests": dict(ttl_counts),
         "one_hour_cache_ttl": {
             "label": ("estimated; the harness default for the main conversation on a subscription within plan "
                       "usage (per https://code.claude.com/docs/en/prompt-caching, 'Which TTL each request gets')"),
-            "usd_1h_write_premium_paid": _money(premium),
-            "returns_after_5_to_60_min_that_read_the_cache": returns_5_60,
-            "usd_saved_on_those_returns": _money(saved),
-            "net_usd": _money(saved - premium),
+            "usd_1h_write_premium_paid": _money(premium) if has_1h else na_1h,
+            "returns_after_5_to_60_min_that_read_the_cache": returns_5_60 if has_1h else na_1h,
+            "usd_saved_on_those_returns": _money(saved) if has_1h else na_1h,
+            "net_usd": _money(saved - premium) if has_1h else na_1h,
             "assumption": ("with a 5-minute TTL, every cache read on a request 5-60 min after the previous one "
                            "would have been a 5-minute write instead (an upper bound: part of the prefix may "
                            "still have been cached by another session); every 1-hour write would have cost the "
@@ -1470,6 +1510,8 @@ FILL_START = "start-up context (system prompt, tools, CLAUDE.md, first message)"
 FILL_AFTER = "context carried over after compaction or a rewrite (summary + start-up)"
 FILL_OUTPUT = "model output (replies, tool calls, thinking)"
 FILL_REST = "not attributed (byte-to-token shortfall, images, content not in the transcript)"
+FILL_CAL_MIN_BYTES = 2000
+FILL_CAL_MIN_PAIRS = 30
 
 
 def analyse_context_fill(runs, bytes_per_token):
@@ -1484,6 +1526,7 @@ def analyse_context_fill(runs, bytes_per_token):
     comp_tot, growth_tot = Counter(), Counter()
     raw_attr = measured = 0.0
     covered = total_turns = images = 0
+    chains_ = []
     for run, turns in runs:
         if not turns:
             continue
@@ -1497,18 +1540,39 @@ def analyse_context_fill(runs, bytes_per_token):
             continue
         chain = max(chains.values(), key=len)
         covered += len(chain)
-        fill = run["fill"]
-        fts = [f[0] for f in fill]
-        comp = Counter({FILL_START: chain[0]["prompt"]})
-        comp_tot.update(comp)
+        fts = [f[0] for f in run["fill"]]
+        pairs = []
         for prev, cur in zip(chain, chain[1:]):
             delta = cur["prompt"] - prev["prompt"]
-            if delta < 0 or any(prev["ts"] <= c <= cur["ts"] for c in run["compact_ts"]):
+            reset = delta < 0 or any(prev["ts"] <= c <= cur["ts"] for c in run["compact_ts"])
+            raw = Counter()
+            if not reset:
+                for _, key, n in run["fill"][bisect.bisect_right(fts, prev["ts"]):bisect.bisect_right(fts, cur["ts"])]:
+                    raw[key] += n
+            pairs.append((prev, cur, delta, reset, raw))
+        chains_.append((chain, pairs))
+    # Bytes per token per source, calibrated on request pairs whose added content came from one source
+    # only: (growth - previous output) tokens against the bytes recorded. Too few pairs: the global ratio.
+    per_src, carry = defaultdict(list), []
+    for _, pairs in chains_:
+        for prev, cur, delta, reset, raw in pairs:
+            if reset:
+                continue
+            b = sum(raw.values())
+            rest = delta - prev["output"]
+            if len(raw) == 1 and b >= FILL_CAL_MIN_BYTES and rest > 0:
+                per_src[next(iter(raw))].append(b / rest)
+            if b < 200 and prev["output"] >= 200:
+                carry.append(delta / prev["output"])
+    bpt = {k: statistics.median(v) for k, v in per_src.items() if len(v) >= FILL_CAL_MIN_PAIRS}
+    for chain, pairs in chains_:
+        comp = Counter({FILL_START: chain[0]["prompt"]})
+        comp_tot.update(comp)
+        for prev, cur, delta, reset, raw in pairs:
+            if reset:
                 comp = Counter({FILL_AFTER: cur["prompt"]})
             else:
-                add = Counter()
-                for _, key, n in fill[bisect.bisect_right(fts, prev["ts"]):bisect.bisect_right(fts, cur["ts"])]:
-                    add[key] += n / bytes_per_token
+                add = Counter({k: n / bpt.get(k, bytes_per_token) for k, n in raw.items()})
                 out_t = float(prev["output"])
                 raw = out_t + sum(add.values())
                 raw_attr += raw
@@ -1552,9 +1616,26 @@ def analyse_context_fill(runs, bytes_per_token):
         merged_growth[labels.get(k, k if isinstance(k, str) else "other")] += v
     tools_in = sum(v for k, v in merged_in.items() if k.startswith("tool results"))
     return {
-        "label": ("estimated: measured prompt growth between requests, attributed to the previous output "
-                  "(measured tokens) and to the content recorded in between (bytes / %.2f bytes per token)"
-                  % bytes_per_token),
+        "label": ("estimated, by tokens (not dollars): measured prompt growth between requests, attributed to "
+                  "the previous output (measured tokens) and to the content recorded in between (bytes / bytes "
+                  "per token, calibrated per source where possible)"),
+        "bytes_per_token": {
+            "global": round(bytes_per_token, 2),
+            "calibrated_sources": {labels[k]: {"bytes_per_token": round(v, 2), "pairs": len(per_src[k])}
+                                   for k, v in sorted(bpt.items(), key=lambda kv: -comp_tot.get(kv[0], 0))
+                                   if k in labels},
+            "rule": ("per source: median of bytes / (growth - previous output tokens) over request pairs whose "
+                     "added content came from that source only (at least %d bytes), when there are at least %d "
+                     "such pairs; other sources use the global ratio" % (FILL_CAL_MIN_BYTES, FILL_CAL_MIN_PAIRS)),
+        },
+        "output_carried_into_next_prompt": {
+            "median_growth_per_output_token": round(statistics.median(carry), 2) if carry else "n/a (no pairs)",
+            "pairs": len(carry),
+            "note": ("growth / previous output tokens on request pairs with almost nothing else added (under 200 "
+                     "bytes, output 200 tokens or more). Under 1 would mean part of the output (e.g. thinking) is "
+                     "not carried into later prompts; output is attributed in full, scaled down only when the "
+                     "attributed total exceeds the measured growth"),
+        },
         "requests_covered": covered, "requests_total": total_turns,
         "prompt_tokens_covered": round(all_in),
         "check_attributed_over_measured_growth": round(raw_attr / measured, 2) if measured else None,
@@ -1583,12 +1664,15 @@ ITEM_TEXT = {
                "re-writes and start-up writes listed as separate items.", None, None),
     "returned_after_expiry": (
         "Returning to a session after its cache expired", "avoidable",
-        "The first request after a gap longer than the cache TTL (1 h for the main conversation on a "
-        "subscription) writes the whole context again, whatever else changed.",
+        "The first request after a gap longer than the cache TTL recorded on the previous request ({ttl}) "
+        "writes the context again, except the part still cached (e.g. the system prompt), whatever else "
+        "changed.",
         "Start a fresh session (/clear) instead of continuing, when the old context is not needed.",
-        "A fresh session starts at the size this session's first request had, and the old context is not "
-        "needed later. Covers the returning request only. Compacting instead does not avoid it: after a "
-        "break the summary request reads the history uncached (Claude Code prompt-caching docs)."),
+        "Returning request only: the tokens it re-wrote minus what a fresh session's first request would "
+        "have written (this session's first prompt minus the cache read on the return). Assumes the old "
+        "context was not needed later. A fresh session would also avoid later re-reads of the old context, "
+        "which are not counted, so this is not the whole saving of /clear. Compacting instead does not avoid "
+        "it: after a break the summary request reads the history uncached (Claude Code prompt-caching docs)."),
     "subagent_resumed_after_expiry": (
         "Resuming a finished subagent after its 5-min cache expired", "avoidable",
         "A subagent that had handed back (or ended its reply) was sent more work after more than 5 "
@@ -1613,8 +1697,8 @@ ITEM_TEXT = {
         "The switch could have waited; then the request would have read the cache."),
     "ttl_switch": (
         "Cache TTL changed between two requests seconds apart", "avoidable",
-        "One request wrote the context with a 5-minute TTL and the next, seconds later, asked for a "
-        "1-hour TTL (or the reverse) and did not read it, so the context was written twice.",
+        "One request wrote the context with a 5-minute TTL; the next, seconds later, used 1-hour cache "
+        "breakpoints, which missed, and " + MIXING_TTL_RULE + ", so the context was written twice.",
         "Harness change: use the same TTL on consecutive requests of a conversation.",
         "With one TTL the second request would have read what the first had just written."),
     "compaction": (
@@ -1625,6 +1709,10 @@ ITEM_TEXT = {
         "Earlier messages changed (e.g. rewind, images or tool results removed)", "ordinary work",
         "The request did not extend the previous one; the cause is not identified further. Not "
         "counted as avoidable.", None, None),
+    "ttl_unknown": (
+        "Cache miss, cause unknown (TTL not recorded)", "ordinary work",
+        "This request or the one before has no request record, so the cache TTL is not known and no "
+        "TTL-dependent cause is assigned. Not counted as avoidable.", None, None),
     "unexplained": (
         "Cache miss with no identified cause", "ordinary work",
         "No compaction, model, tools, TTL or gap explains it. Not counted as avoidable.", None, None),
@@ -1646,7 +1734,8 @@ def _summary_group(r):
     if r["over"]:
         return "subagent_long_wait"
     return {"tools/system changed": "tools_changed", "model changed": "model_changed", TTL_SWITCH: "ttl_switch",
-            "compaction": "compaction", "earlier messages changed": "earlier_changed"}.get(r["cls"], "unexplained")
+            "compaction": "compaction", "earlier messages changed": "earlier_changed",
+            TTL_UNKNOWN: "ttl_unknown"}.get(r["cls"], "unexplained")
 
 
 def build_summary(r, miss_rows, parent_runs, sub_runs):
@@ -1676,8 +1765,13 @@ def build_summary(r, miss_rows, parent_runs, sub_runs):
         groups[_summary_group(row)].append(row)
     items = []
 
+    ttl = r["parents"]["cache_ttl_on_parent_requests"]
+    ttl_text = "here: " + ", ".join("%s on %s" % (k, _plural(v, "parent request"))
+                                    for k, v in sorted(ttl.items(), key=lambda kv: -kv[1])) if ttl else "n/a"
+
     def item(key, usd, tokens=None, count=None, avoidable=None, measure="measured", **extra):
         title, kind, how, by, assumption = ITEM_TEXT[key]
+        how = how.replace("{ttl}", ttl_text)
         d = {"key": key, "item": title, "usd": _money(usd), "pct_of_total": _pct(usd, total), "tokens": tokens,
              "count": count, "kind": kind, "measure": measure, "how_it_arises": how}
         if kind == "avoidable":
@@ -1699,7 +1793,7 @@ def build_summary(r, miss_rows, parent_runs, sub_runs):
          "separately listed items)", one_hour_premium_usd=one_h["usd_1h_write_premium_paid"],
          one_hour_net_usd=one_h["net_usd"])
     for key in ("returned_after_expiry", "subagent_resumed_after_expiry", "subagent_long_wait", "tools_changed",
-                "model_changed", "ttl_switch", "compaction", "earlier_changed", "unexplained"):
+                "model_changed", "ttl_switch", "compaction", "earlier_changed", "ttl_unknown", "unexplained"):
         rows = groups.get(key)
         if not rows:
             continue
@@ -1712,12 +1806,27 @@ def build_summary(r, miss_rows, parent_runs, sub_runs):
                   "by_request_source": dict(Counter(x["source"] for x in rows))}
 
         def fresh(rows_):
-            return sum(min(x["tokens"], max(x["prev_prompt"] - x["first_prompt"], 0)) * x["wprice"] / 1e6
+            # A fresh start would have written its own first prompt, less what is still cached.
+            return sum(max(x["tokens"] - max(x["first_prompt"] - x["read"], 0), 0) * x["wprice"] / 1e6
                        for x in rows_ if x["wprice"] is not None)
         if key == "returned_after_expiry":
-            item(key, spend, avoidable=fresh(rows), usd_if_cache_had_been_warm=_money(extra), **common)
+            comp = [x for x in rows if x["cls"] == "compaction"]
+            item(key, spend, avoidable=fresh(rows),
+                 usd_if_cache_had_been_warm=_money(sum(x["usd"] or 0 for x in rows if x["cls"] != "compaction")),
+                 warm_note="excludes the returns with a compaction in the gap, which a warm cache would not "
+                           "have avoided",
+                 of_which_compaction_in_gap={"count": len(comp), "usd": _money(sum(x["spend"] or 0 for x in comp))},
+                 tokens_rewritten_median=round(statistics.median([x["tokens"] for x in rows])),
+                 context_before_return_median=round(statistics.median([x["prev_prompt"] for x in rows])),
+                 read_at_return_median=round(statistics.median([x["read"] for x in rows])), **common)
         elif key == "subagent_resumed_after_expiry":
             item(key, spend, avoidable=extra, usd_avoided_by_fresh_spawn_instead=_money(fresh(rows)), **common)
+        elif key == "ttl_switch":
+            vers = sorted({x["version"] for x in rows if x["version"] != "other"},
+                          key=lambda v: tuple(int(n) for n in v.split(".")))
+            item(key, spend, avoidable=extra, **common,
+                 followed_a_return_after_expiry_or_compaction=sum(1 for x in rows if x["after_expired_or_compaction"]),
+                 claude_code_versions=(vers[0] + " to " + vers[-1]) if vers else "n/a (not recorded)")
         elif ITEM_TEXT[key][1] == "avoidable":
             item(key, spend, avoidable=extra, **common)
         else:
@@ -1734,6 +1843,10 @@ def build_summary(r, miss_rows, parent_runs, sub_runs):
     avoid = sum(d["avoidable_usd"] for d in items if isinstance(d.get("avoidable_usd"), float))
     out["avoidable_total"] = {"usd": _money(avoid), "pct_of_total": _pct(avoid, total),
                               "note": "sum of the avoidable figures above, each under its own assumption"}
+    mid = [d for d in items if d["key"] in ("tools_changed", "model_changed", "ttl_switch")]
+    out["mid_session_changes"] = {"count": sum(d["count"] for d in mid),
+                                  "avoidable_usd": _money(sum(d["avoidable_usd"] for d in mid)),
+                                  "items": [d["key"] for d in mid]}
     out["not_seen"] = [ITEM_TEXT[k][0] for k in ("returned_after_expiry", "subagent_resumed_after_expiry",
                                                  "tools_changed", "model_changed", "ttl_switch")
                        if not groups.get(k)]
@@ -1823,7 +1936,8 @@ def share_block(r):
         if ex:
             lines.append("- Returns to a session after its cache expired: %d (median gap %s), %s of usage"
                          % (ex["count"], _fmt_gap(ex["gap_hours_median"]), _fmt_pct(ex["pct_of_total"])))
-            lines.append("- Avoidable by a fresh session instead (if the old context was not needed): at most %s"
+            lines.append("- Of those, saved on the returning requests alone by starting a fresh session instead "
+                         "(if the old context was not needed; later re-reads not counted): at most %s"
                          % _usd_str(ex["avoidable_usd"]))
         else:
             lines.append("- Returns to a session after its cache expired: none found")
@@ -1882,9 +1996,11 @@ def share_block(r):
     cf = r["context_fill"]
     srcs = {x["source"]: x["share_of_input_pct"] for x in cf["sources"]}
     if srcs:
-        lines.append("- Context sent, by source (estimated): start-up %s, tool results %s, model output %s"
-                     % (_fmt_pct(srcs.get(FILL_START, 0.0)), _fmt_pct(cf["tool_results_share_of_input_pct"]),
-                        _fmt_pct(srcs.get(FILL_OUTPUT, 0.0))))
+        parts = sorted([("tool results", cf["tool_results_share_of_input_pct"]),
+                        ("start-up", srcs.get(FILL_START, 0.0)), ("model output", srcs.get(FILL_OUTPUT, 0.0))],
+                       key=lambda kv: -(kv[1] or 0))
+        lines.append("- Context sent, by source (estimated, share of tokens): "
+                     + ", ".join("%s %s" % (k, _fmt_pct(v)) for k, v in parts))
     else:
         lines.append("- Context sent, by source: n/a (no recorded requests)")
     return "\n".join(lines)
@@ -1911,7 +2027,7 @@ def _fmt_usd(v):
 
 
 def _plural(n, word):
-    return "%d %s%s" % (n, word, "" if n == 1 else "s")
+    return "%d %s%s" % (n, word, "" if n == 1 else ("es" if word.endswith("s") else "s"))
 
 
 def _fmt_pct(v):
@@ -1921,9 +2037,10 @@ def _fmt_pct(v):
 ALLOWANCE_NOTE = (
     "Dollars are API list prices, used here as a proxy. Anthropic's documentation does not publish how a "
     "subscription's usage limits convert from tokens or dollars: it lists what affects usage (conversation "
-    "length, model, effort, tools, files) and says cached content counts less when reused and that the first "
-    "message after a long break counts that content in full again. So the ranking and the relative size of "
-    "items are a guide; the dollar figures are not a share of your allowance.")
+    "length, model, effort, tools, files). The Claude Code costs page (https://code.claude.com/docs/en/costs, "
+    "'Why usage climbs in a long session') says each message \"re-reads that history at the cached token rate\" "
+    "and that after a break the cache has expired and the full context is processed again. So the ranking and "
+    "the relative size of items are a guide; the dollar figures are not a share of your allowance.")
 
 
 def print_summary(r):
@@ -1959,13 +2076,30 @@ def print_summary(r):
             head += " (%d spawns)" % d["count"]
         p(head)
         if d["kind"] == "avoidable":
-            p("      AVOIDABLE [spend %s; avoidable part estimated]: %s%s, by: %s" % (
+            p("      AVOIDABLE [spend %s; avoidable part estimated]: %s%s%s, by: %s" % (
                 d["measure"].split(" ")[0], "at most " if d["key"] == "returned_after_expiry" else "",
-                _fmt_usd(d["avoidable_usd"]), d["avoided_by"]))
+                _fmt_usd(d["avoidable_usd"]),
+                " on the returning requests only (later re-reads of the old context not counted)"
+                if d["key"] == "returned_after_expiry" else "", d["avoided_by"]))
             p("      assumption: " + d["assumption"])
+            if d["key"] == "returned_after_expiry":
+                p("      " + d["how_it_arises"])
+                p("      per return [measured]: context before the return, median %s tokens; re-written, median "
+                  "%s; read from cache on the return, median %s" % (
+                      f"{d['context_before_return_median']:,}", f"{d['tokens_rewritten_median']:,}",
+                      f"{d['read_at_return_median']:,}"))
+                c = d["of_which_compaction_in_gap"]
+                p("      of which Claude Code compacted the idle session during the gap: %s, %s spent on the "
+                  "returns (the compaction summary requests are not recorded and not counted)"
+                  % (_plural(c["count"], "return"), _fmt_usd(c["usd"])))
             if "usd_if_cache_had_been_warm" in d:
-                p("      for comparison: had the cache still been warm it would have cost %s less; no habit "
-                  "achieves that for gaps of hours" % _fmt_usd(d["usd_if_cache_had_been_warm"]))
+                p("      for comparison: had the cache still been warm, the other returns would have cost %s less "
+                  "(%s)" % (_fmt_usd(d["usd_if_cache_had_been_warm"]), d["warm_note"]))
+            if d["key"] == "ttl_switch":
+                p("      " + d["how_it_arises"])
+                p("      %d of %d followed a return after the cache expired or after an idle compaction; Claude "
+                  "Code versions: %s" % (d["followed_a_return_after_expiry_or_compaction"], d["count"],
+                                         d["claude_code_versions"]))
             if "usd_avoided_by_fresh_spawn_instead" in d:
                 p("      alternative: a fresh subagent instead of the resume would have saved at most %s"
                   % _fmt_usd(d["usd_avoided_by_fresh_spawn_instead"]))
@@ -1973,7 +2107,9 @@ def print_summary(r):
             p("      ordinary work [%s]: %s" % (d["measure"], d["how_it_arises"]))
         if "parents_usd" in d:
             p("      parent sessions %s, subagents %s" % (_fmt_usd(d["parents_usd"]), _fmt_usd(d["subagents_usd"])))
-        if d["key"] == "writes" and d.get("one_hour_premium_usd") is not None:
+        if d["key"] == "writes" and isinstance(d.get("one_hour_premium_usd"), str):
+            p("      1-hour cache write premium on parent sessions: " + d["one_hour_premium_usd"])
+        elif d["key"] == "writes" and d.get("one_hour_premium_usd") is not None:
             net = d["one_hour_net_usd"]
             p("      includes the 1-hour cache write premium on parent sessions, %s; the 1-hour TTL %s here "
               "(estimated; see A.5)" % (_fmt_usd(d["one_hour_premium_usd"]),
@@ -1982,6 +2118,10 @@ def print_summary(r):
     a = s["avoidable_total"]
     p("Avoidable items together: at most %s (%s of recorded usage), each under its own assumption."
       % (_fmt_usd(a["usd"]), _fmt_pct(a["pct_of_total"])))
+    m = s["mid_session_changes"]
+    if m["count"]:
+        p("  of which tools, model or TTL changed mid-session: %s, %s avoidable"
+          % (_plural(m["count"], "cache miss"), _fmt_usd(m["avoidable_usd"])))
     if s["not_seen"]:
         p("Not seen here: " + "; ".join(s["not_seen"]) + ".")
     cf = r["context_fill"]
@@ -1989,13 +2129,18 @@ def print_summary(r):
         top = ", ".join("%s %s" % (x["source"].split(" (")[0], _fmt_pct(x["share_of_input_pct"]))
                         for x in cf["sources"][:6])
         p("")
-        p("What the re-sent context is made of [estimated; section B]: " + top)
+        p("What the re-sent context is made of [estimated, share of prompt tokens, not dollars; section B]: "
+          "tool results together %s; largest sources: %s" % (_fmt_pct(cf["tool_results_share_of_input_pct"]), top))
 
 
 def _fmt_gap(hours):
     if hours is None:
         return "n/a"
-    return "%.1f h" % hours if hours >= 1 else "%d min" % round(hours * 60)
+    if hours >= 1:
+        return "%.1f h" % hours
+    if hours * 60 >= 1:
+        return "%d min" % round(hours * 60)
+    return "%d s" % round(hours * 3600)
 
 
 def print_text(r):
@@ -2086,19 +2231,31 @@ def print_parents(r):
     p("4. Returns after the cache expired [%s]: %d (the summary's item; any cause)" % (g["label"], g["count"]))
     if g["count"]:
         p("  gap hours %s" % fmt_dist(g["gap_hours"]).replace("median ", "median ", 1))
-        p("  context at return, tokens %s" % fmt_dist(g["context_tokens_at_return"]))
+        p("  context before the return, tokens %s" % fmt_dist(g["context_tokens_before_return"]))
+        p("  re-written on the return, tokens   %s" % fmt_dist(g["tokens_rewritten_at_return"]))
+        p("  read from cache on the return      %s" % fmt_dist(g["tokens_read_from_cache_at_return"]))
         for k, v in g["by_gap"].items():
             p("  gap %-12s %3d misses, %s tokens re-written, $%.2f spent"
               % (k, v["misses"], f"{v['tokens_rewritten']:,}", v["usd_spent"]))
-        p("  the alternatives: continuing re-writes the whole context once; /clear starts at the start-up "
+        c = g["of_which_compaction_in_the_gap"]
+        p("  of which compacted in the gap: %d, $%.2f spent, re-written %s; compaction minutes after the "
+          "previous request %s" % (c["count"], c["usd_spent"], fmt_dist(c["tokens_rewritten"]),
+                                   fmt_dist(c["compaction_minutes_after_previous_request"])))
+        p("    " + c["note"])
+        p("  the alternatives: continuing re-writes the context once; /clear starts at the start-up "
           "size and loses the context; /compact after a break reads the whole history uncached to summarise "
           "it, so it does not avoid the cost (Claude Code prompt-caching docs)")
+    p("  cache TTL on parent requests: %s" % (", ".join("%s %d" % kv for kv in pa["cache_ttl_on_parent_requests"].items())
+                                              or "n/a (no requests)"))
     o = pa["one_hour_cache_ttl"]
     p("5. One-hour cache TTL on parent sessions [%s]" % o["label"])
-    p("  1-hour write premium paid $%.2f; %d returns 5-60 min later read the cache, saving $%.2f; net $%.2f"
-      % (o["usd_1h_write_premium_paid"], o["returns_after_5_to_60_min_that_read_the_cache"],
-         o["usd_saved_on_those_returns"], o["net_usd"]))
-    p("  assumption: %s" % o["assumption"])
+    if isinstance(o["net_usd"], str):
+        p("  " + o["net_usd"])
+    else:
+        p("  1-hour write premium paid $%.2f; %d returns 5-60 min later read the cache, saving $%.2f; net $%.2f"
+          % (o["usd_1h_write_premium_paid"], o["returns_after_5_to_60_min_that_read_the_cache"],
+             o["usd_saved_on_those_returns"], o["net_usd"]))
+        p("  assumption: %s" % o["assumption"])
 
 
 def print_fill(cf):
@@ -2116,6 +2273,16 @@ def print_fill(cf):
       "shown as 'not attributed')" % cf["check_attributed_over_measured_growth"])
     p("  images and documents (not sized; their tokens fall in 'not attributed'): %d"
       % cf["images_and_documents_not_sized"])
+    bt = cf["bytes_per_token"]
+    p("  bytes per token: global %.2f; calibrated: %s" % (bt["global"], ", ".join(
+        "%s %.2f (%d pairs)" % (k.replace("tool results: ", ""), v["bytes_per_token"], v["pairs"])
+        for k, v in bt["calibrated_sources"].items()) or "none (too few pairs; global ratio used)"))
+    p("    rule: " + bt["rule"])
+    oc = cf["output_carried_into_next_prompt"]
+    p("  model output carried into the next prompt: %s tokens of growth per output token over %d pairs"
+      % (oc["median_growth_per_output_token"], oc["pairs"]))
+    p("    " + oc["note"])
+    p("  tool results together: %s of prompt tokens" % _fmt_pct(cf["tool_results_share_of_input_pct"]))
     p("  %-74s %8s %8s" % ("source", "input", "growth"))
     for x in cf["sources"]:
         if (x["share_of_input_pct"] or 0) < 0.1 and (x["share_of_growth_pct"] or 0) < 0.1:
@@ -2197,6 +2364,9 @@ def print_subagents(r):
     p("6. Endings [%s]" % e["label"])
     for k, v in e["by_kind"].items():
         p("  %-64s %3d spawns, $%.2f, parent saw: %s" % (k, v["spawns"], v["usd"], v["parent_notification_status"]))
+    if e["subagent_files_without_usage_not_listed"]:
+        p("  subagent files with no recorded request (not spawns in these counts, not listed): %d"
+          % e["subagent_files_without_usage_not_listed"])
 
 
 def print_startup(r):

@@ -636,10 +636,24 @@ class WholeMachineTest(unittest.TestCase):
     def test_ttl_switch_cause(self):
         _, r = self.build()
         causes = r["spend"]["mid_run_misses"]["parents"]["by_cause"]
-        self.assertEqual(causes[T.TTL_SWITCH]["count"], 2)
+        # Only 5 min -> 1 h is the documented 'Mixing different TTLs' case; 1 h -> 5 min stays unexplained.
+        self.assertEqual(causes[T.TTL_SWITCH]["count"], 1)
+        self.assertEqual(causes["unexplained"]["count"], 1)
         self.assertEqual(causes["tools/system changed"]["count"], 1)
         self.assertEqual(causes["model changed"]["count"], 1)
-        self.assertNotIn("unexplained", causes)
+        d = next(x for x in r["summary"]["items"] if x["key"] == "ttl_switch")
+        self.assertIn("Mixing different TTLs", d["how_it_arises"])
+        self.assertNotIn("or the reverse", d["how_it_arises"])
+        self.assertEqual(d["claude_code_versions"], "9.9.9 to 9.9.9")
+        self.assertEqual(d["followed_a_return_after_expiry_or_compaction"], 0)
+        m = r["summary"]["mid_session_changes"]
+        self.assertEqual(m["count"], 3)
+
+    def test_gap_buckets_all_listed(self):
+        _, r = self.build()
+        g = r["parents"]["returns_after_cache_expired_by_gap"]
+        self.assertEqual(list(g["by_gap"]), [label for _, _, label in T.GAP_HOUR_BUCKETS])
+        self.assertEqual(g["of_which_compaction_in_the_gap"]["count"], 0)
 
     def test_parent_depth(self):
         _, r = self.build()
@@ -707,6 +721,92 @@ class ContextFillTest(unittest.TestCase):
             for secret in (MCP_SECRET, "acme_secret_server", CUSTOM_SECRET, ATTACH_SECRET, PROMPT_SECRET,
                            "acme-secret-kind", "fake file body", SECRET_PATH, "projA", "sess1", fx.root):
                 self.assertNotIn(secret, out, (secret, extra))
+
+
+class TtlDependenceTest(unittest.TestCase):
+    """Machines whose main thread uses the 5-minute TTL, versions without request records, idle compaction."""
+
+    def test_five_minute_main_thread(self):
+        fx = Fixture(self)
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000))
+        m.turn(10, 12, usage(20000, 30000))
+        m.turn(10 + 20 * 60, 12 + 20 * 60, usage(0, 50100))          # 20-minute gap: past a 5-min TTL
+        fx.parent("projA", "sess1", m)
+        r = fx.report()
+        g = r["parents"]["returns_after_cache_expired_by_gap"]
+        self.assertEqual(g["count"], 1)
+        self.assertEqual(g["by_gap"]["15-60 min"]["misses"], 1)
+        self.assertEqual(len(g["by_gap"]), len(T.GAP_HOUR_BUCKETS))
+        o = r["parents"]["one_hour_cache_ttl"]
+        self.assertTrue(str(o["net_usd"]).startswith("n/a"))
+        self.assertTrue(str(o["usd_1h_write_premium_paid"]).startswith("n/a"))
+        d = next(x for x in r["summary"]["items"] if x["key"] == "returned_after_expiry")
+        self.assertIn("5 min on 3 parent requests", d["how_it_arises"])
+        self.assertNotIn("1 h", d["how_it_arises"])
+        _, text = run_main("--projects-dir", fx.root)
+        for phrase in ("gaps of hours", "on a subscription) writes", "no habit"):
+            self.assertNotIn(phrase, text)
+        self.assertIn("n/a (no 1-hour cache writes", text)
+        self.assertIn("median gap 20 min", text)
+
+    def test_no_request_records_means_cause_unknown(self):
+        fx = Fixture(self)
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000, w1h=20000), ttl="1h")
+        m.turn(10, 12, usage(20000, 30000, w1h=30000), ttl="1h")
+        m.turn(3 * 3600, 3 * 3600 + 2, usage(0, 50100, w1h=50100), ttl="1h")
+        fx.parent("projA", "sess1", usage_only(m))
+        r = fx.report()
+        causes = r["spend"]["mid_run_misses"]["parents"]["by_cause"]
+        self.assertEqual(list(causes), [T.TTL_UNKNOWN])
+        keys = {d["key"] for d in r["summary"]["items"]}
+        self.assertIn("ttl_unknown", keys)
+        self.assertNotIn("returned_after_expiry", keys)
+        self.assertNotIn("ttl_switch", keys)
+        self.assertEqual(r["parents"]["returns_after_cache_expired_by_gap"]["count"], 0)
+
+    def test_idle_compaction_return(self):
+        fx = Fixture(self)
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000, w1h=20000), ttl="1h")
+        m.turn(10, 12, usage(20000, 60000, w1h=60000), ttl="1h")
+        m.lines.append({"type": "system", "subtype": "compact_boundary", "timestamp": ts(10 + 55 * 60)})
+        m.turn(3 * 3600, 3 * 3600 + 2, usage(0, 25000, w1h=25000), ttl="1h", keep=0, base=None)
+        fx.parent("projA", "sess1", m)
+        r = fx.report()
+        c = r["parents"]["returns_after_cache_expired_by_gap"]["of_which_compaction_in_the_gap"]
+        self.assertEqual(c["count"], 1)
+        self.assertEqual(c["compaction_minutes_after_previous_request"]["median"], 55.0)
+        d = next(x for x in r["summary"]["items"] if x["key"] == "returned_after_expiry")
+        self.assertEqual(d["of_which_compaction_in_gap"]["count"], 1)
+        # A warm cache would not have avoided a return after compaction.
+        self.assertEqual(d["usd_if_cache_had_been_warm"], 0)
+        _, text = run_main("--projects-dir", fx.root)
+        self.assertIn("compaction summary requests are not recorded", text)
+        _, share = run_main("--projects-dir", fx.root, "--share")
+        self.assertIn("on the returning requests alone", share)
+        self.assertIn("later re-reads not counted", share)
+        for out in (text, share):
+            self.assertNotIn(fx.root, out)
+            self.assertNotIn("projA", out)
+
+    def test_fresh_session_saving_subtracts_what_is_still_cached(self):
+        fx = Fixture(self)
+        m = main_run().first(0, 2, STARTUP_A, "b", usage(0, 20000, w1h=20000), ttl="1h")
+        m.turn(10, 12, usage(20000, 60000, w1h=60000), ttl="1h")
+        m.turn(3 * 3600, 3 * 3600 + 2, usage(15000, 65100, w1h=65100), ttl="1h")
+        fx.parent("projA", "sess1", m)
+        d = next(x for x in fx.report()["summary"]["items"] if x["key"] == "returned_after_expiry")
+        # Re-written 80,003 - 15,000 = 65,003; a fresh start writes 20,003 - 15,000 = 5,003; saving 60,000 x $8/MTok.
+        self.assertEqual(d["tokens"], 65003)
+        self.assertAlmostEqual(d["avoidable_usd"], 0.48, places=2)
+        self.assertEqual(d["read_at_return_median"], 15000)
+
+
+class SecondsGapTest(unittest.TestCase):
+    def test_short_gaps_in_seconds(self):
+        self.assertEqual(T._fmt_gap(6 / 3600.0), "6 s")
+        self.assertEqual(T._fmt_gap(0.5), "30 min")
+        self.assertEqual(T._fmt_gap(2.0), "2.0 h")
+        self.assertEqual(T._plural(2, "cache miss"), "2 cache misses")
 
 
 class OneHourSubagentWriteTest(unittest.TestCase):
