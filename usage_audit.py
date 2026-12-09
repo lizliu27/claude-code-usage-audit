@@ -17,8 +17,8 @@ numbers, dollars, UTC dates, built-in agent type and tool names, Claude model na
 and Claude Code version numbers. Transcript text, paths and project names are never
 printed: projects are project-1, project-2...; custom agent types are custom-1...;
 MCP and custom tool names are mcp-tool-1..., other-tool-1...; model IDs that are not
-plain claude-* names are other-model; file paths are compared only as SHA-256 hashes
-in memory.
+plain claude-* names are other-model; file paths and subagent start-up blocks are
+compared only as SHA-256 hashes in memory, never printed.
 
 Usage:
     python3 usage_audit.py [--projects-dir DIR] [--since YYYY-MM-DD] [--json | --share]
@@ -594,6 +594,8 @@ def build_spawn(path, run, stats):
                 "evidence": "request-body", "shape_hash": first_req["shape"],
                 "params_sig": first_req["params_sig"],
                 "startup_hash": _sha(startup) if startup else None, "startup_blocks": len(startup),
+                # Per-block hashes and sizes, for the block-by-block sibling comparison. In memory only.
+                "_block_hashes": [_sha(b) for b in startup], "startup_block_bytes": [_bytes(b) for b in startup],
                 "startup_bytes": _bytes(startup), "brief_bytes": _bytes(brief) if brief is not None else 0,
                 "after_brief_bytes": _bytes(rest) + sum(_bytes(m.get("content")) for m in later),
                 "post_brief_hash": _sha([rest] + [m.get("content") for m in later]),
@@ -955,6 +957,165 @@ def analyse(all_spawns, stats, record_types):
         "wider_scenario_startup_only_tokens": avoidable(wide)["tokens"],
         "note": "Tokens move from cache write to cache read; they are not removed.",
     }
+    strict = [(gaps_session[id(s)][1], s) for s in hits(gaps_session, WINDOW_5M, "request-body")]
+    out["startup_blocks_vs_previous_sibling"] = compare_startup_blocks(all_spawns, spawns, strict)
+    return out
+
+
+# --------------------------------------------------------------------------- start-up blocks, one by one
+
+ROLE_COUNT = 3
+ROLE_NAMES = ("rules", "git_status", "attribution")
+ROLE_RULE = ("Roles are assigned by position only, and only when the first message has exactly 3 leading "
+             "<system-reminder> blocks: 1 = rules (CLAUDE.md files + memory index), 2 = git status, 3 = commit "
+             "attribution, the order described in issue #112089. The blocks carry no structural marker (each "
+             "is a plain text block) and their sizes overlap, so with fewer or more blocks it is not known "
+             "which block is missing or added; those pairs are compared only as a whole (all leading blocks "
+             "identical or not). No role is inferred from block text: blocks are compared only by SHA-256 in memory.")
+STRICT_PAIRING = ("strict (as in the existing start-up figures): the most recent earlier spawn in the same "
+                  "parent session with the same model, tools+system shape, request params and identical "
+                  "leading blocks as a whole, whose first response had arrived before this spawn's first "
+                  "request, at most 5 min earlier. Leading blocks are identical in every strict pair by "
+                  "construction, so this pairing cannot show which block breaks a match.")
+LOOSE_PAIRING = ("loose (the issue commenter's): the most recent earlier spawn in the same parent session with "
+                 "the same agent type and model whose first response had arrived before this spawn's first "
+                 "request, at most 5 min earlier (first request to first request). Tools+system, request params "
+                 "and the leading blocks may differ; that is what is counted.")
+
+
+def loose_sibling_pairs(all_spawns, window=WINDOW_5M):
+    """(predecessor, spawn) for in-range spawns under the loose pairing."""
+    groups = defaultdict(list)
+    for sp in all_spawns:
+        if sp["ts"] is not None:
+            groups[(sp["_session"], sp["_agent_raw"], sp["model"])].append(sp)
+    pairs = []
+    for members in groups.values():
+        members.sort(key=lambda s: s["ts"])
+        for i, sp in enumerate(members):
+            if not sp["in_range"]:
+                continue
+            for cand in reversed(members[:i]):
+                done = cand["resp_ts"] if cand["resp_ts"] is not None else cand["ts"]
+                if done <= sp["ts"]:
+                    if sp["ts"] - cand["ts"] <= window:
+                        pairs.append((cand, sp))
+                    break
+    return pairs
+
+
+def _compare_pair(a, b):
+    """Facts about one (predecessor, spawn) pair. None if either lacks a request body."""
+    if a["evidence"] != "request-body" or b["evidence"] != "request-body":
+        return None
+    ha, hb = a["_block_hashes"], b["_block_hashes"]
+    roles = len(ha) == len(hb) == ROLE_COUNT
+    f = {"tools_system_same": a["shape_hash"] == b["shape_hash"], "params_same": a["params_sig"] == b["params_sig"],
+         "roles_known": roles, "block_count_same": len(ha) == len(hb),
+         "all_same": bool(hb) and ha == hb}
+    for i, name in enumerate(ROLE_NAMES):
+        f[name + "_same"] = roles and ha[i] == hb[i]
+    f["prefix_before_messages_same"] = f["tools_system_same"] and f["params_same"]
+    return f
+
+
+def _avoid_tokens(pairs_tokens, already):
+    """pairs_tokens: [(spawn, tokens or None)] -> tokens, list-price dollars (5m write - read)."""
+    tokens, usd, unpriced, with_est = 0, 0.0, 0, 0
+    for s, t in pairs_tokens:
+        if t is None:
+            continue
+        with_est += 1
+        tokens += t
+        p = price_for(s["pkey"], 0)
+        if p is None:
+            unpriced += t
+        else:
+            usd += t * (p[P_W5] - p[P_READ]) / 1e6
+    if with_est == 0:
+        return {"pairs": len(pairs_tokens) + already, "pairs_with_estimate": 0, "tokens": "n/a", "usd": "n/a",
+                "already_cached": already}
+    return {"pairs": len(pairs_tokens) + already, "pairs_with_estimate": with_est, "tokens": tokens,
+            "usd": _money(usd), "unpriced_tokens": unpriced, "already_cached": already}
+
+
+def _pairing_report(pairs, definition):
+    rows = defaultdict(Counter)
+    before, after, before3 = [], [], []
+    already_b = already_a = 0
+    for a, b in pairs:
+        f = _compare_pair(a, b)
+        for key in (b["agent_type"], "all"):
+            r = rows[key]
+            r["pairs"] += 1
+            if f is None:
+                r["without_request_bodies"] += 1
+                continue
+            r["with_request_bodies"] += 1
+            r["tools_system_differ"] += not f["tools_system_same"]
+            r["params_differ"] += not f["params_same"]
+            r["block_count_differs"] += not f["block_count_same"]
+            r["three_blocks_both"] += f["roles_known"]
+            r["other_layout"] += f["block_count_same"] and not f["roles_known"]
+            for name in ROLE_NAMES:
+                r[name + "_same"] += f[name + "_same"]
+            r["all_leading_blocks_same"] += f["all_same"]
+            r["all_leading_blocks_same_three_blocks"] += f["all_same"] and f["roles_known"]
+        if f is None or not f["prefix_before_messages_same"]:
+            continue
+        cached = b.get("startup_cached")
+        t = b.get("startup_tokens_est")
+        if f["all_same"]:
+            if cached:
+                already_b += 1
+            else:
+                before.append((b, t))
+                if f["roles_known"]:
+                    before3.append((b, t))
+        if f["rules_same"]:
+            if cached:
+                already_a += 1
+            else:
+                nb = b["startup_bytes"]
+                after.append((b, round(t * b["startup_block_bytes"][0] / nb) if t is not None and nb else None))
+    total = rows["all"]
+    return {
+        "definition": definition,
+        "pairs": total["pairs"],
+        "by_agent_type": {k: dict(v) for k, v in sorted(rows.items()) if k != "all"},
+        "all_agent_types": dict(total),
+        "breakpoint_just_before_brief": dict(_avoid_tokens(before, already_b), assumption=(
+            "A cache breakpoint on the last leading block. A pair saves only if tools+system, request params "
+            "and every leading block equal the predecessor's (prefix matching). Avoidable = this spawn's "
+            "estimated start-up tokens (byte share), moved from 5m write to read; same method as the "
+            "existing start-up figures.")),
+        "breakpoint_just_before_brief_three_block_pairs_only": dict(_avoid_tokens(before3, 0), assumption=(
+            "As above, counting only pairs where both have 3 leading blocks, the same base as the "
+            "end-of-rules estimate.")),
+        "breakpoint_at_end_of_rules_block": dict(_avoid_tokens(after, already_a), assumption=(
+            "A cache breakpoint on the first leading block (rules), assigned only when both have 3 leading "
+            "blocks. A pair saves if tools+system, request params and the rules block equal the "
+            "predecessor's; git status and attribution may differ. Avoidable = estimated start-up tokens x "
+            "the rules block's share of start-up bytes, moved from 5m write to read. Even when every block "
+            "is identical it saves only the rules block.")),
+    }
+
+
+def compare_startup_blocks(all_spawns, spawns, strict_pairs):
+    """Leading blocks of messages[0] compared one by one with the previous sibling's."""
+    out = {"label": "block identity measured (SHA-256 per block, compared in memory, never printed); "
+                    "avoidable tokens and dollars estimated",
+           "roles_rule": ROLE_RULE,
+           "leading_block_counts": dict(Counter(str(s["startup_blocks"]) for s in spawns
+                                                if s["evidence"] == "request-body"))}
+    if not spawns:
+        out["status"] = "n/a (no spawns)"
+    elif not any(s["evidence"] == "request-body" for s in spawns):
+        out["status"] = "n/a (no request bodies recorded)"
+    else:
+        out["status"] = "ok"
+    out["strict"] = _pairing_report(strict_pairs, STRICT_PAIRING)
+    out["loose"] = _pairing_report(loose_sibling_pairs(all_spawns), LOOSE_PAIRING)
     return out
 
 
@@ -1983,6 +2144,7 @@ def share_block(r):
     else:
         lines.append(label + "%s over %d spawns%s" % (_usd_str(cons["usd"]), cons["spawns_with_estimate"],
                                                       " (priced models only)" if cons.get("unpriced_tokens") else ""))
+    lines.append(_share_block_line(r["startup_blocks_vs_previous_sibling"], s["count"], has_body))
     lay = r["first_message_layout"]
     sb_bytes, st_tok = lay["startup_bytes"], lay["startup_tokens_est"]
     if has_body and sb_bytes.get("n"):
@@ -2004,6 +2166,35 @@ def share_block(r):
     else:
         lines.append("- Context sent, by source: n/a (no recorded requests)")
     return "\n".join(lines)
+
+
+def _share_block_line(c, spawn_count, has_body):
+    """One line: loose-pairing block comparison and the two breakpoint estimates (tokens, no '$')."""
+    label = "- Start-up blocks vs previous sibling (same session, type and model, within 5 min): "
+    if not spawn_count:
+        return label + "n/a (no spawns)"
+    if not has_body:
+        return label + "n/a (no request bodies recorded)"
+    t = c["loose"]["all_agent_types"]
+    n = t.get("with_request_bodies", 0)
+    if not n:
+        return label + "n/a (no spawn followed a finished sibling within 5 min)"
+    n3 = t.get("three_blocks_both", 0)
+    if n3:
+        blocks = "rules block same in %d of %d, git status in %d of %d" % (
+            t.get("rules_same", 0), n3, t.get("git_status_same", 0), n3)
+    else:
+        blocks = "all blocks same in %d of %d (roles n/a: no pair with 3 leading blocks)" % (
+            t.get("all_leading_blocks_same", 0), n)
+
+    def tok(v):
+        if isinstance(v["tokens"], str):
+            return "n/a (no qualifying pair)" if not v["pairs"] else "n/a (no start-up token estimate)"
+        return "%s tokens" % f"{v['tokens']:,}"
+    x = c["loose"]
+    return label + "%d pairs, %s; avoidable (estimated) with a breakpoint before the brief %s, at the end of " \
+        "the rules block %s" % (n, blocks, tok(x["breakpoint_just_before_brief"]),
+                                tok(x["breakpoint_at_end_of_rules_block"]) if n3 else "n/a (no 3-block pairs)")
 
 
 def fmt_dist(d):
@@ -2445,6 +2636,65 @@ def print_startup(r):
         p("      %s" % v["assumption"])
     p("  wider scenario, start-up blocks only: %s tokens" % _fmt_tokens(a["wider_scenario_startup_only_tokens"]))
     p("  %s" % a["note"])
+    print_block_comparison(r["startup_blocks_vs_previous_sibling"])
+
+
+def _frac(x, n):
+    return "n/a" if not n else "%d of %d (%.0f%%)" % (x, n, 100.0 * x / n)
+
+
+def _fmt_avoid(v):
+    if isinstance(v["tokens"], str):
+        why = "no qualifying pair" if not v["pairs"] else "no start-up token estimate"
+        return "n/a (%s; %d pairs qualify)" % (why, v["pairs"])
+    s = "%s tokens, %s over %d pairs (%d with estimate)" % (
+        f"{v['tokens']:,}", _fmt_usd(v["usd"]), v["pairs"], v["pairs_with_estimate"])
+    if v.get("unpriced_tokens"):
+        s += " (unpriced: %s tokens)" % f"{v['unpriced_tokens']:,}"
+    return s
+
+
+def print_block_comparison(c):
+    p = print
+    p("Start-up blocks compared one by one with the previous sibling [%s]" % c["label"])
+    p("  roles: " + c["roles_rule"])
+    p("  leading blocks per spawn: %s" % c["leading_block_counts"])
+    if c["status"] != "ok":
+        p("  " + c["status"])
+        return
+    for key in ("strict", "loose"):
+        x = c[key]
+        p("  pairing %s" % x["definition"])
+        if not x["pairs"]:
+            p("    n/a (no pairs)")
+            continue
+        p("    %-16s %5s %9s %14s %12s %12s %12s %12s %12s" % (
+            "agent type", "pairs", "no bodies", "tools/sys diff", "3 blocks", "rules same", "git st. same",
+            "attrib. same", "all same"))
+        p("    (x/n: x pairs out of n; 'same' = identical to the predecessor's block; role columns count only "
+          "pairs where both have 3 leading blocks)")
+        for name, v in list(x["by_agent_type"].items()) + [("all", x["all_agent_types"])]:
+            n, n3 = v.get("with_request_bodies", 0), v.get("three_blocks_both", 0)
+            p("    %-16s %5d %9d %14s %12s %12s %12s %12s %12s" % (
+                name[:16], v["pairs"], v.get("without_request_bodies", 0),
+                "%d/%d" % (v.get("tools_system_differ", 0), n), "%d/%d" % (n3, n),
+                "%d/%d" % (v.get("rules_same", 0), n3), "%d/%d" % (v.get("git_status_same", 0), n3),
+                "%d/%d" % (v.get("attribution_same", 0), n3), "%d/%d" % (v.get("all_leading_blocks_same", 0), n)))
+        t = x["all_agent_types"]
+        n, n3 = t.get("with_request_bodies", 0), t.get("three_blocks_both", 0)
+        p("    [measured] git status block differed in %s of the 3-block pairs; rules block differed in %s; "
+          "tools+system differed in %s of pairs with request bodies; request params differed in %s; "
+          "block counts differed in %s"
+          % (_frac(n3 - t.get("git_status_same", 0), n3), _frac(n3 - t.get("rules_same", 0), n3),
+             _frac(t.get("tools_system_differ", 0), n), _frac(t.get("params_differ", 0), n),
+             _frac(t.get("block_count_differs", 0), n)))
+        for k, label in (("breakpoint_just_before_brief", "(a) just before the brief"),
+                         ("breakpoint_just_before_brief_three_block_pairs_only",
+                          "(a) on 3-block pairs only"),
+                         ("breakpoint_at_end_of_rules_block", "(b) at the end of the rules block")):
+            v = x[k]
+            p("    %-34s [estimated] %s" % (label, _fmt_avoid(v)))
+            p("        assumption: %s" % v["assumption"])
 
 
 def main(argv=None):

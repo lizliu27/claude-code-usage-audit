@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -816,6 +817,132 @@ class OneHourSubagentWriteTest(unittest.TestCase):
         o = fx.report()["spend"]["mid_run_misses"]["subagents"]["options"]["one_hour_ttl_on_finishing_request_only"]
         # The prompt was already written at the 1h price: the option adds (almost) nothing.
         self.assertLess(o["usd_extra"], 0.01)
+
+
+# --------------------------------------------------------------------------- start-up blocks one by one
+
+STARTUP_GIT = [STARTUP_A[0], {"type": "text", "text": SR + "fake git status, another branch"}, STARTUP_A[2]]
+
+
+class BlockComparisonTest(unittest.TestCase):
+    def pair(self, startup1, startup2, shape2=None):
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", Run("b1").first(0, 3, startup1, "brief b1", usage(0, 30000)))
+        r2 = Run("b2").first(60, 63, startup2, "brief b2", usage(18000, 21000))
+        if shape2:
+            for rec in r2.lines:
+                if rec["type"] == "api-request":
+                    rec["shapeHash"] = shape2
+        fx.sub("projA", "sess1", r2)
+        return fx, fx.report()
+
+    def text(self, fx, *extra):
+        return run_main("--projects-dir", fx.root, *extra)[1]
+
+    def test_git_status_differs_rules_identical(self):
+        fx, r = self.pair(STARTUP_A, STARTUP_GIT)
+        c = r["startup_blocks_vs_previous_sibling"]
+        lo = c["loose"]["all_agent_types"]
+        self.assertEqual((c["loose"]["pairs"], lo["three_blocks_both"], lo["rules_same"], lo["git_status_same"],
+                          lo["attribution_same"], lo["all_leading_blocks_same"]), (1, 1, 1, 0, 1, 0))
+        self.assertEqual(c["strict"]["pairs"], 0)    # the strict pairing hides this pair
+        self.assertEqual(r["avoidable_startup_writes"]["conservative"]["spawns"], 0)
+        a = c["loose"]["breakpoint_just_before_brief"]
+        b = c["loose"]["breakpoint_at_end_of_rules_block"]
+        self.assertEqual((a["pairs"], a["tokens"]), (0, "n/a"))
+        self.assertEqual(b["pairs"], 1)
+        self.assertTrue(0 < b["tokens"])
+        self.assertGreater(b["usd"], 0)
+        out = self.text(fx)
+        self.assertIn("(a) just before the brief", out)
+        self.assertIn("n/a (no qualifying pair; 0 pairs qualify)", out)
+        self.assertIn("git status in 0 of 1", r["share_block"])
+        self.assertIn("before the brief n/a (no qualifying pair)", r["share_block"])
+
+    def test_rules_tokens_are_byte_share_of_startup(self):
+        fx, r = self.pair(STARTUP_A, STARTUP_A)
+        c = r["startup_blocks_vs_previous_sibling"]
+        a = c["loose"]["breakpoint_just_before_brief"]
+        b = c["loose"]["breakpoint_at_end_of_rules_block"]
+        rules_share = len(STARTUP_A[0]["text"]) / sum(len(x["text"]) for x in STARTUP_A)
+        self.assertAlmostEqual(b["tokens"], a["tokens"] * rules_share, delta=1)
+        # The strict pairing's before-the-brief figure is the existing conservative figure.
+        cons = r["avoidable_startup_writes"]["conservative"]
+        s = c["strict"]["breakpoint_just_before_brief"]
+        self.assertEqual((s["tokens"], s["usd"], s["pairs"]), (cons["tokens"], cons["usd"], cons["spawns"]))
+        self.assertEqual(c["loose"]["all_agent_types"]["all_leading_blocks_same"], 1)
+
+    def test_rules_block_differs(self):
+        _, r = self.pair(STARTUP_A, STARTUP_B)
+        lo = r["startup_blocks_vs_previous_sibling"]["loose"]
+        t = lo["all_agent_types"]
+        self.assertEqual((t["rules_same"], t["git_status_same"], t["attribution_same"]), (0, 1, 1))
+        self.assertEqual(lo["breakpoint_at_end_of_rules_block"]["tokens"], "n/a")
+        self.assertEqual(lo["breakpoint_just_before_brief"]["tokens"], "n/a")
+
+    def test_tools_system_differ(self):
+        _, r = self.pair(STARTUP_A, STARTUP_A, shape2="shape-other")
+        lo = r["startup_blocks_vs_previous_sibling"]["loose"]
+        self.assertEqual(lo["all_agent_types"]["tools_system_differ"], 1)
+        self.assertEqual(lo["all_agent_types"]["all_leading_blocks_same"], 1)
+        self.assertEqual(lo["breakpoint_just_before_brief"]["pairs"], 0)
+        self.assertEqual(lo["breakpoint_at_end_of_rules_block"]["pairs"], 0)
+
+    def test_fewer_than_three_blocks(self):
+        fx, r = self.pair(STARTUP_A[:2], STARTUP_A[:2])
+        lo = r["startup_blocks_vs_previous_sibling"]["loose"]
+        t = lo["all_agent_types"]
+        self.assertEqual((t["three_blocks_both"], t["other_layout"], t["all_leading_blocks_same"]), (0, 1, 1))
+        self.assertEqual((t.get("rules_same"), t.get("git_status_same")), (0, 0))
+        self.assertGreater(lo["breakpoint_just_before_brief"]["tokens"], 0)
+        self.assertEqual(lo["breakpoint_at_end_of_rules_block"]["tokens"], "n/a")
+        self.assertIn("roles n/a: no pair with 3 leading blocks", r["share_block"])
+        self.assertIn("at the end of the rules block n/a (no 3-block pairs)", r["share_block"])
+        # 3 blocks against 2: compared only as a whole.
+        _, r = self.pair(STARTUP_A, STARTUP_A[:2])
+        t = r["startup_blocks_vs_previous_sibling"]["loose"]["all_agent_types"]
+        self.assertEqual((t["block_count_differs"], t["three_blocks_both"], t["all_leading_blocks_same"]), (1, 0, 0))
+
+    def test_no_request_bodies(self):
+        fx = Fixture(self)
+        for name, t in (("n1", 0), ("n2", 60)):
+            fx.sub("projA", "sess1", usage_only(Run(name).first(t, t + 3, STARTUP_A, "b", usage(0, 30000))))
+        r = fx.report()
+        c = r["startup_blocks_vs_previous_sibling"]
+        self.assertEqual(c["status"], "n/a (no request bodies recorded)")
+        self.assertEqual(c["loose"]["all_agent_types"]["without_request_bodies"], 1)
+        self.assertIn("Start-up blocks vs previous sibling (same session, type and model, within 5 min): n/a (no "
+                      "request bodies recorded)", r["share_block"])
+        self.assertIn("n/a (no request bodies recorded)", self.text(fx))
+        ShareBlockTest.check_form(self, r["share_block"])
+
+    def test_no_spawns_and_no_pairs(self):
+        fx = Fixture(self)
+        fx.parent("projA", "sess1", Run("main", qs="repl_main_thread").first(0, 3, STARTUP_A, "b", usage(0, 9)))
+        self.assertIn("within 5 min): n/a (no spawns)", fx.report()["share_block"])
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", Run("p1").first(0, 4, STARTUP_A, "b1", usage(0, 30000)))
+        fx.sub("projA", "sess1", Run("p2").first(1, 5, STARTUP_A, "b2", usage(0, 30000)))   # parallel
+        self.assertIn("within 5 min): n/a (no spawn followed a finished sibling within 5 min)",
+                      fx.report()["share_block"])
+
+    def test_planted_block_text_is_never_printed(self):
+        planted = ["PLANTED-RULES-acme-claude-md", "PLANTED-GIT-feature/acme-secret-branch",
+                   "PLANTED-ATTRIB-acme-coauthor"]
+        s1 = [{"type": "text", "text": SR + p + " /home/someone/acme-proj"} for p in planted]
+        s2 = [s1[0], {"type": "text", "text": SR + planted[1] + "-changed"}, s1[2]]
+        fx = Fixture(self)
+        fx.sub("projA", "sess1", Run("z1", agent_type="acme-secret-agent", qs="agent:acme-secret-agent")
+               .first(0, 3, s1, "brief", usage(0, 30000)), agent_type="acme-secret-agent")
+        fx.sub("projA", "sess1", Run("z2", agent_type="acme-secret-agent", qs="agent:acme-secret-agent")
+               .first(60, 63, s2, "brief", usage(18000, 21000)), agent_type="acme-secret-agent")
+        r = fx.report()
+        self.assertIn("custom-1", r["startup_blocks_vs_previous_sibling"]["loose"]["by_agent_type"])
+        for extra in ([], ["--json"], ["--share"]):
+            out = self.text(fx, *extra)
+            for secret in planted + ["acme", "/home/someone", "projA", "sess1", fx.root]:
+                self.assertNotIn(secret, out, (extra, secret))
+            self.assertIsNone(re.search(r"\b[0-9a-f]{64}\b", out), extra)   # no hashes
 
 
 if __name__ == "__main__":
