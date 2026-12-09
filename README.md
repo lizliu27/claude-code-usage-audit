@@ -47,37 +47,38 @@ The text output starts with one ranked summary, then the detail:
 - **A. Parent sessions.** Bill by token type, model and request source; context growth (cache read per request by position, cost by session length, share of the longest sessions); mid-session cache misses by cause; returns after the cache expired by gap; what the 1-hour cache TTL costs and saves.
 - **B. What fills the context.** Which sources make up the prompt of every request: start-up context, tool results by tool, model output, attachments, your prompts. Built-in tool names are shown; MCP and custom tool names are replaced by `mcp-tool-1`, `other-tool-1` and so on.
 - **C. Subagents.** Bill, context growth, mid-run misses, hand-back size, duplicate file reads, how spawns ended.
-- **D. Subagent start-up context.** The measurement from issue #112089: every spawn writes the same start-up blocks to the cache again.
+- **D. Subagent start-up context.** The measurement from issue #112089: every spawn writes the same start-up blocks to the cache again. It also compares the start-up blocks one by one with the previous sibling's (rules, git status, commit attribution) and estimates the saving for a cache breakpoint just before the brief and for one at the end of the rules block.
 
 The project began as a subagent-only measurement prompted by issue #112089; on the machine below, subagents turned out to be under half the usage, and most of what was avoidable sat in the parent sessions, which every Claude Code user has.
 
 ## Findings on one machine
 
-One heavy user's machine, 115 parent sessions and 152 subagent spawns from 2026-10-17 to 2026-12-08, run at 2026-12-08 15:19 UTC. All figures are from [RESULTS-local.md](RESULTS-local.md), which has the full tables.
+One heavy user's machine, 117 parent sessions and 154 subagent spawns from 2026-10-17 to 2026-12-09, run at 2026-12-09 16:00 UTC. All figures are from [RESULTS-local.md](RESULTS-local.md), which has the full tables.
 
-Recorded usage: $963.87 at API list prices. Parent sessions 58.2%, subagents 41.8%.
+Recorded usage: $979.22 at API list prices. Parent sessions 58.3%, subagents 41.7%.
 
 | # | Item | Share | Kind | Avoidable part (estimated) |
 |---|---|---|---|---|
-| 1 | Re-reading the conversation on every request | 31.2% | ordinary work | — |
-| 2 | Writing new content to the cache | 27.8% | ordinary work | — |
-| 3 | Model output | 27.3% | ordinary work | — |
-| 4 | Returning to a session after its cache expired (93 times, median gap 10.9 h) | 10.1% | avoidable | at most $74.10 on the returning requests only (later re-reads not counted), by starting fresh when the old context is not needed |
-| 5 | Resuming a finished subagent after its 5-min cache expired | 1.9% | avoidable | $17.30, by resuming within 5 minutes |
+| 1 | Re-reading the conversation on every request | 31.0% | ordinary work | — |
+| 2 | Writing new content to the cache | 27.7% | ordinary work | — |
+| 3 | Model output | 27.2% | ordinary work | — |
+| 4 | Returning to a session after its cache expired (98 times, median gap 11.9 h) | 10.5% | avoidable | at most $78.13 on the returning requests only (later re-reads not counted), by starting fresh when the old context is not needed |
+| 5 | Resuming a finished subagent after its 5-min cache expired | 1.8% | avoidable | $17.30, by resuming within 5 minutes |
 | 6 | Tool list or system prompt changed mid-session | 0.5% | avoidable | $5.07, by keeping tools and system prompt fixed within a session |
 | 7 | Cache TTL changed between two requests seconds apart | 0.5% | avoidable | $4.64, by a harness change |
 | 8 | Subagent start-up context written again (issue #112089) | 0.3% | avoidable | $0.37, by a harness change |
 
-Smaller items (compaction, a model switch, one unexplained miss) are 0.1% each. The avoidable figures together are at most $102.52 (10.6%), each under its own assumption.
+Smaller items (compaction, a model switch, one unexplained miss) are 0.1% each. The avoidable figures together are at most $106.55 (10.9%), each under its own assumption.
 
 What this says, for this machine only:
 
-- **Most usage is the cost of doing the work.** The longest tenth of parent sessions account for 54.5% of parent dollars. Long sessions re-read a large context on every request. That is spend, not waste.
-- **The largest avoidable item is coming back to an old session.** After a gap longer than the cache TTL (1 hour on almost all main-thread requests here), the next request writes the context again, except the part still cached. Here the context before a return was a median 135,281 tokens; the return re-wrote a median 71,917 and read a median 25,643 from cache. In 18 of the 93 returns Claude Code had compacted the idle session during the gap, so the return wrote only the compacted context. Compacting by hand after a break does not help: per the docs, the summary request then reads the history uncached. Starting fresh does help on the returning request, if the old context is no longer needed. The tool reports that saving as an upper bound, because the records cannot tell whether the old context was needed; it does not count later re-reads, which a fresh start would also avoid.
+- **Most usage is the cost of doing the work.** The longest tenth of parent sessions account for 53.7% of parent dollars. Long sessions re-read a large context on every request. That is spend, not waste.
+- **The largest avoidable item is coming back to an old session.** After a gap longer than the cache TTL (1 hour on almost all main-thread requests here), the next request writes the context again, except the part still cached. Here the context before a return was a median 135,064 tokens; the return re-wrote a median 71,188 and read a median 26,031 from cache. In 19 of the 98 returns Claude Code had compacted the idle session during the gap, so the return wrote only the compacted context. Compacting by hand after a break does not help: per the docs, the summary request then reads the history uncached. Starting fresh does help on the returning request, if the old context is no longer needed. The tool reports that saving as an upper bound, because the records cannot tell whether the old context was needed; it does not count later re-reads, which a fresh start would also avoid.
 - **A small harness item showed up:** five times, a request wrote the context with a 5-minute TTL and the next one, seconds later, used 1-hour cache breakpoints, which missed, so the context was written again. The platform rule "Mixing different TTLs" explains why the 5-minute entry did not count. All five followed a return after the cache expired or an idle compaction, in Claude Code 2.1.309 to 2.1.318.
-- **The 1-hour TTL itself pays off here:** its write premium cost $89.91 and it saved up to $272.87 more than that (estimated).
-- **Tool results are the largest part of what is re-sent:** 37.6% of prompt tokens (Bash alone 28.4%), then the start-up context 24.7% and model output 22.6% (estimated, by tokens, not dollars).
-- **The subagent start-up re-write from issue #112089 is real here, and small.** The tool confirms the issue's mechanism: no first request had a cache breakpoint before the brief, and none of 12 controlled pairs read the start-up blocks from cache. The size differs: start-up blocks here are a median 12,959 bytes, against about 117 KB on the issue author's machine, and most siblings here ran in parallel, where a breakpoint would not help. On a machine with a large start-up context and sequential spawns, the issue's figures are the better guide.
+- **The 1-hour TTL itself pays off here:** its write premium cost $92.70 and it saved up to $272.73 more than that (estimated).
+- **Tool results are the largest part of what is re-sent:** 37.6% of prompt tokens (Bash alone 28.2%), then the start-up context 24.8% and model output 22.6% (estimated, by tokens, not dollars).
+- **The subagent start-up re-write from issue #112089 is real here, and small.** The tool confirms the issue's mechanism: no first request had a cache breakpoint before the brief, and none of 12 controlled pairs read the start-up blocks from cache. The size differs: start-up blocks here are a median 13,036 bytes, against about 117 KB on the issue author's machine, and most siblings here ran in parallel, where a breakpoint would not help. On a machine with a large start-up context and sequential spawns, the issue's figures are the better guide.
+- **Where the breakpoint goes (from a comment on the issue).** Compared one by one with the previous sibling (same session, agent type and model, within 5 minutes), the rules block (CLAUDE.md files and memory index) matched in 25 of 25 pairs and the git-status block in 15 of 25. Estimated saving with a breakpoint just before the brief: 63,689 tokens, $0.37 (12 pairs); at the end of the rules block: 100,054 tokens, $0.61 (22 pairs). That points the same way as the commenter's counts, on a small sample; neither position was tested live. See [RESULTS-local.md](RESULTS-local.md#the-start-up-blocks-one-by-one-where-should-the-breakpoint-go).
 
 ## Usage allowance: what the dollars mean
 
@@ -108,14 +109,14 @@ What the code does (checked against `usage_audit.py`):
 - It reads files under the projects directory and writes nothing. It has no network code; it imports only standard-library modules for files, JSON, hashing, regular expressions, statistics, sorting and dates.
 - The output holds only counts, token numbers, dollars, UTC dates, built-in agent type and tool names (such as `general-purpose`, `Read`, `Bash`), Claude model names, Claude Code version numbers, and structural labels such as record types and cache breakpoint positions.
 - Transcript text, file paths and project names are never printed. Projects appear as `project-1`, `project-2`; custom agent types as `custom-1`; MCP and custom tool names as `mcp-tool-1`, `other-tool-1`; model IDs that are not plain `claude-<family>-<version>` names as `other-model`. Version strings and breakpoint positions of an unexpected shape appear as `other`.
-- File paths are compared only as SHA-256 hashes in memory (to find duplicate reads); the hashes are not printed.
+- File paths are compared only as SHA-256 hashes in memory (to find duplicate reads), and so are the start-up blocks of each subagent's first message (to compare them with the previous sibling's); the hashes are not printed.
 - If the projects directory is missing, the error message does not repeat the path.
 
 The text, `--json` and `--share` outputs follow the same rules. Read the output before you share it all the same.
 
 ## Limits
 
-- One machine, one heavy user, 2026-10-17 to 2026-12-08, most subagent spawns in one project. Read the percentages as rough; the result does not generalise.
+- One machine, one heavy user, 2026-10-17 to 2026-12-09, most subagent spawns in one project. Read the percentages as rough; the result does not generalise.
 - Dollars are API list prices, used as a proxy for allowance (see above).
 - Estimates: every avoidable figure, the start-up token split, the context-fill shares, report and duplicate-read token counts.
 - Requests with no recorded response (aborted or failed, possibly billed) are counted but not priced. Side requests that leave no record in the transcripts, such as compaction summary calls, are not included.
@@ -127,24 +128,25 @@ The text, `--json` and `--share` outputs follow the same rules. Read the output 
 
 One machine proves little: the answer depends on how long your sessions run, how often you come back to old ones, and how you use subagents. If you run the tool, please post your numbers in an issue on this repository. If your start-up context is large and you spawn subagents one after another, a comment on [issue #112089](https://github.com/anthropics/claude-code/issues/112089) with the start-up line would help there too.
 
-The easiest way is `--share` (or the one-line command under [Run it](#run-it)). It prints a few lines: recorded usage and its split, the shares of the three ordinary items, the share in the longest sessions, returns after the cache expired and what a fresh start would save, late subagent resumes, other avoidable misses, the start-up re-write from issue #112089, and what the context is made of. The same block ends the normal text output. It holds only numbers, UTC dates and the repo link. Where a figure cannot be computed on your machine (no request bodies recorded, models not in the price table, no spawns), it says "n/a" and why, instead of a zero.
+The easiest way is `--share` (or the one-line command under [Run it](#run-it)). It prints a few lines: recorded usage and its split, the shares of the three ordinary items, the share in the longest sessions, returns after the cache expired and what a fresh start would save, late subagent resumes, other avoidable misses, the start-up re-write from issue #112089 and how often each start-up block matched the previous sibling's, and what the context is made of. The same block ends the normal text output. It holds only numbers, UTC dates and the repo link. Where a figure cannot be computed on your machine (no request bodies recorded, models not in the price table, no spawns), it says "n/a" and why, instead of a zero.
 
 Sample, from the run above:
 
 ```
 Claude Code usage audit (https://github.com/lizliu27/claude-code-usage-audit)
-- Run 2026-12-08 15:19 UTC. Dollars are API list prices, a proxy: plans do not publish allowances in dollars or tokens.
-- Recorded usage: $963.87 over 115 parent sessions and 152 subagent spawns, 2026-10-17 to 2026-12-08
-- Split: parent sessions 58.2%, subagents 41.8%
-- Ordinary work: re-reading context 31.2%, writing new context 27.8%, model output 27.3%
-- Longest tenth of parent sessions: 54.5% of parent spend; subagent spawns over 50 turns: 48.9% of subagent spend
-- Returns to a session after its cache expired: 93 (median gap 10.9 h), 10.1% of usage
-- Of those, saved on the returning requests alone by starting a fresh session instead (if the old context was not needed; later re-reads not counted): at most $74.10
+- Run 2026-12-09 16:00 UTC. Dollars are API list prices, a proxy: plans do not publish allowances in dollars or tokens.
+- Recorded usage: $979.22 over 117 parent sessions and 154 subagent spawns, 2026-10-17 to 2026-12-09
+- Split: parent sessions 58.3%, subagents 41.7%
+- Ordinary work: re-reading context 31.0%, writing new context 27.7%, model output 27.2%
+- Longest tenth of parent sessions: 53.7% of parent spend; subagent spawns over 50 turns: 48.4% of subagent spend
+- Returns to a session after its cache expired: 98 (median gap 11.9 h), 10.5% of usage
+- Of those, saved on the returning requests alone by starting a fresh session instead (if the old context was not needed; later re-reads not counted): at most $78.13
 - Subagents resumed after their 5-min cache expired: 19, $17.30 avoidable by resuming sooner
 - Other avoidable cache misses (tools, model or TTL changed mid-session): 20, $10.75
 - Subagent start-up re-write avoidable with a cache breakpoint (anthropics/claude-code#112089): $0.37 over 12 spawns
-- Median subagent start-up context: 12,959 bytes (about 5,155 tokens)
-- Context sent, by source (estimated, share of tokens): tool results 37.6%, start-up 24.7%, model output 22.6%
+- Start-up blocks vs previous sibling (same session, type and model, within 5 min): 25 pairs, rules block same in 25 of 25, git status in 15 of 25; avoidable (estimated) with a breakpoint before the brief 63,689 tokens, at the end of the rules block 100,054 tokens
+- Median subagent start-up context: 13,036 bytes (about 5,155 tokens)
+- Context sent, by source (estimated, share of tokens): tool results 37.6%, start-up 24.8%, model output 22.6%
 ```
 
 If you post more than the block, share numbers only. Do not paste transcript text, paths or project names. The tool does not print them, but check what you paste.
